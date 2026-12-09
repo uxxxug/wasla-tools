@@ -4,12 +4,15 @@
   "private": true,
   "type": "module",
   "description": "Wasla Tool Plane — registry, ingestion adapters, isolation policy, evidence gate and task orchestrator for externally sourced tools. Control plane only; execution adapters run outside Core.",
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "build": "tsc -p tsconfig.build.json",
-    "start": "node dist/server.js"
+    "start": "node dist/server.js",
+    "check:docs": "node scripts/check-docs.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
