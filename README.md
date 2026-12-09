@@ -43,6 +43,14 @@ scripts/check-docs.mjs  doc gate: every module documented, every doc linked
 schemas/                tool-manifest v1 JSON Schema
 ```
 
+## Where this lives
+
+This repository is the control plane. The contract it publishes for other
+services to read — the manifest and the record — is proposed to CORE in
+`uxxxug/wasla-core` (ADR 0025, pull request #92). CORE owns the contract; this
+repository owns the machinery. Nothing here is deployed, and no runner exists
+yet, so no isolation claim in these documents rests on a live sandbox.
+
 ## Status
 
 Prototype, tested locally (48 tests, typecheck clean). Not merged, not deployed,
