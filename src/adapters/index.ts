@@ -10,7 +10,7 @@
  * turn the result into evidence. Execution belongs to the isolated runner.
  */
 
-import type { ToolKind, ToolManifest } from '../contracts.js';
+import type { IsolationProfile, ToolKind, ToolManifest } from '../contracts.js';
 
 export interface AdapterStep {
   /** `fetch` | `verify` | `install` | `run` | `probe` | `stop` | `remove`. */
@@ -37,7 +37,12 @@ export interface ToolAdapter {
   readonly kind: ToolKind;
   /** Rejects manifests that cannot be ingested by this adapter at all. */
   accepts(manifest: ToolManifest): { ok: true } | { ok: false; reason: string };
-  plan(manifest: ToolManifest): InstallPlan;
+  /**
+   * The isolation profile is optional because a plan may be inspected before
+   * a scan exists; when supplied, resource and network flags are taken from
+   * the policy's clamped profile rather than from the tool's own claims.
+   */
+  plan(manifest: ToolManifest, isolation?: IsolationProfile): InstallPlan;
 }
 
 export class AdapterError extends Error {
@@ -67,11 +72,29 @@ const ociAdapter: ToolAdapter = {
     if (!/^sha256:[a-f0-9]{64}$/.test(ref) && !/^[^:]+@sha256:[a-f0-9]{64}$/.test(ref)) {
       return { ok: false, reason: 'an OCI image must be referenced by digest, not by tag' };
     }
+    // A reference carrying its own digest must agree with the digest the
+    // manifest claims; otherwise the pull fetches one artifact while every
+    // install/healthcheck record speaks about another.
+    const embedded = /@(sha256:[a-f0-9]{64})$/.exec(ref)?.[1] ?? (/^sha256:[a-f0-9]{64}$/.test(ref) ? ref : undefined);
+    if (embedded && embedded !== manifest.source.digest) {
+      return { ok: false, reason: `reference digest ${embedded} does not match manifest digest ${manifest.source.digest}` };
+    }
     return { ok: true };
   },
-  plan: (manifest) => {
+  plan: (manifest, isolation) => {
     const dir = sandboxPath(manifest);
     const image = manifest.source.ref;
+    const readOnly = isolation ? isolation.filesystem === 'read-only' : manifest.runtime.writablePaths.length === 0;
+    const memory = isolation ? isolation.memoryMb : manifest.runtime.memoryMb;
+    const cpus = isolation ? isolation.cpus : manifest.runtime.cpus;
+    const pids = isolation ? isolation.pids : 128;
+    const network = isolation
+      ? isolation.network === 'none'
+        ? 'none'
+        : 'bridge'
+      : manifest.runtime.network.length === 0
+        ? 'none'
+        : 'bridge';
     return {
       kind: 'oci-image',
       toolId: manifest.id,
@@ -86,14 +109,30 @@ const ociAdapter: ToolAdapter = {
         },
         {
           op: 'verify',
-          command: ['docker', 'image', 'inspect', '--format', '{{.Id}}', image],
-          expectation: `inspect reports ${manifest.source.digest}`,
+          // The image id is the config digest; the reference digest is the
+          // manifest digest the record is about. Compare the latter.
+          command: ['docker', 'image', 'inspect', '--format', '{{index .RepoDigests 0}}', image],
+          expectation: `RepoDigests reports ${manifest.source.digest}`,
           timeoutMs: 30_000,
         },
         {
           op: 'run',
-          command: ['docker', 'run', '--rm', '--read-only', '--pids-limit', '128', image],
-          expectation: 'container starts with the isolation flags derived by policy',
+          command: [
+            'docker',
+            'run',
+            '--rm',
+            ...(readOnly ? ['--read-only'] : []),
+            '--network',
+            network,
+            '--memory',
+            `${memory}m`,
+            '--cpus',
+            String(cpus),
+            '--pids-limit',
+            String(pids),
+            image,
+          ],
+          expectation: 'container starts with the isolation flags derived by policy, not by the tool',
           timeoutMs: 120_000,
         },
       ],
@@ -330,11 +369,17 @@ export function adapterFor(manifest: ToolManifest): ToolAdapter {
   return adapter;
 }
 
-export function planInstall(manifest: ToolManifest): InstallPlan {
+export function planInstall(manifest: ToolManifest, isolation?: IsolationProfile): InstallPlan {
   const adapter = adapterFor(manifest);
   const verdict = adapter.accepts(manifest);
   if (!verdict.ok) throw new AdapterError(`${manifest.id}: ${verdict.reason}`, manifest.kind);
-  return adapter.plan(manifest);
+  const plan = adapter.plan(manifest, isolation);
+  // A plan whose commands do not mention the artifact digest is not a
+  // verifiable plan; the runner would have no way to prove what it installed.
+  if (!plan.steps.some((step) => step.op === 'verify')) {
+    throw new AdapterError(`${manifest.id}: adapter produced no verification step`, manifest.kind);
+  }
+  return plan;
 }
 
 export function supportedKinds(): ToolKind[] {

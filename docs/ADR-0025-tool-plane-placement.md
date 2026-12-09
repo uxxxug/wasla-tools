@@ -1,6 +1,6 @@
 # ADR 0025 — Place the tool plane outside Core, as a control plane plus isolated runners
 
-**Status:** proposed (implementation exists as `@wasla/tool-plane`; not merged, not deployed)
+**Status:** proposed (implementation exists as `@wasla/tool-plane`; not deployed; the owner decision this ADR asks for — hosting and approval policy — is still open)
 **Date:** 2026-12-09
 **Deciders:** owner (not yet asked), architecture
 **Related:** O-8 vision, ADR 0003 (identity ownership), ADR 0022 (integration through Core), mandate §5–§9
@@ -46,8 +46,8 @@ Two failure modes are worse than the gap itself:
 - The control plane adds a service to operate (own database, own backups, own monitoring).
   It is not free, and it should not be stood up before the owner decides the hosting
   question (D-7 in the open work register).
-- Runners are a new attack surface; the isolation tests in this ADR's implementation prove
-  the *policy arithmetic*, not the sandbox itself.
+- Runners are a new attack surface; the local runner proves the execution protocol
+  (deadline, digest, output contract) against a real process, not a sandbox.
 
 ## Alternatives rejected
 

@@ -7,6 +7,13 @@ export { classifyRisk, isolationProfile, licenseVerdict, maxRisk } from './polic
 export type { PolicyInput } from './policy.js';
 export { adapterFor, planInstall, supportedKinds } from './adapters/index.js';
 export type { AdapterStep, InstallPlan, ToolAdapter } from './adapters/index.js';
-export { Orchestrator, validateContract, ContractError } from './orchestrator.js';
+export { Orchestrator, validateContract, ContractError, StepTimeoutError } from './orchestrator.js';
 export type { Executor, OrchestratorDeps } from './orchestrator.js';
 export { createToolPlane } from './server.js';
+export { validateManifest, manifestProblems, ManifestError, MANIFEST_REQUIRED } from './validate.js';
+export { SnapshotStore, StoreError } from './store.js';
+export type { PlaneSnapshot } from './store.js';
+export { createLocalRunner, sha256File } from './runner/local.js';
+export type { LocalRunnerOptions, RunnerCommand } from './runner/local.js';
+export { createRunnerServer } from './runner/http.js';
+export type { RunnerServerOptions } from './runner/http.js';

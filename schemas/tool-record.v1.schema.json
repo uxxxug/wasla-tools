@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wasla.dev/contracts/tools/tool-record.v1.schema.json",
+  "title": "Tool record v1",
+  "description": "The registry's record for one tool: its manifest, its lifecycle state, and the evidence ids that justify that state. `accepted` means reviewed; `available` means proven to run; the two are never the same field value.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["manifest", "state", "evidenceIds", "history"],
+  "properties": {
+    "manifest": { "$ref": "https://wasla.dev/contracts/tools/tool-manifest.v1.schema.json" },
+    "state": {
+      "type": "string",
+      "enum": ["discovered", "scanning", "accepted", "installed", "available", "disabled", "rejected", "removed"]
+    },
+    "evidenceIds": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Hash-chained evidence ids, oldest first. A transition without one is refused by the registry."
+    },
+    "history": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["at", "from", "to", "evidenceId", "actor"],
+        "properties": {
+          "at": { "type": "string" },
+          "from": { "type": "string" },
+          "to": { "type": "string" },
+          "evidenceId": { "type": "string" },
+          "actor": { "type": "string" }
+        }
+      }
+    },
+    "scan": {
+      "type": ["object", "null"],
+      "description": "Last scan report, when one exists. Its absence is what makes an unscanned tool 'unverified', not 'safe'."
+    }
+  },
+  "examples": [
+    {
+      "manifest": {
+        "id": "acme/extractor",
+        "name": "extractor",
+        "kind": "cli",
+        "version": "1.2.3",
+        "source": {
+          "url": "https://github.com/acme/extractor/releases/download/v1.2.3/extractor-linux-amd64",
+          "ref": "v1.2.3",
+          "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "license": "MIT",
+          "vendor": "acme"
+        },
+        "capabilities": [
+          {
+            "name": "text.extract",
+            "version": "1.0.0",
+            "input": { "type": "object", "required": ["text"] },
+            "output": { "type": "object", "required": ["text", "length"] },
+            "sideEffects": "none"
+          }
+        ],
+        "runtime": { "memoryMb": 256, "cpus": 1, "network": [], "writablePaths": [], "privileged": false },
+        "secrets": [],
+        "localPatches": [],
+        "tests": [{ "name": "upstream", "command": "npm test" }],
+        "ingestedAt": "2026-12-09"
+      },
+      "state": "available",
+      "evidenceIds": ["ev-1", "ev-2", "ev-3", "ev-4"],
+      "history": [
+        { "at": "2026-12-09T00:00:00.000Z", "from": "discovered", "to": "scanning", "evidenceId": "ev-1", "actor": "adapter:cli" },
+        { "at": "2026-12-09T00:10:00.000Z", "from": "scanning", "to": "accepted", "evidenceId": "ev-2", "actor": "scanner:trivy" },
+        { "at": "2026-12-09T00:20:00.000Z", "from": "accepted", "to": "installed", "evidenceId": "ev-3", "actor": "runner:r-1" },
+        { "at": "2026-12-09T00:30:00.000Z", "from": "installed", "to": "available", "evidenceId": "ev-4", "actor": "runner:r-1" }
+      ],
+      "scan": null
+    }
+  ]
+}

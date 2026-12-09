@@ -182,4 +182,43 @@ describe('orchestrator', () => {
     expect(() => validateContract(extractContract.output, { text: 'x', length: -1 }, '$')).toThrow(/below 0/);
     expect(() => validateContract(extractContract.output, { length: 1 }, '$')).toThrow(/required/);
   });
+
+  it('enforces the deadline even when the executor never settles', async () => {
+    const ledger = new EvidenceLedger();
+    const registry = new ToolRegistry(ledger);
+    const orchestrator = new Orchestrator({
+      registry,
+      ledger,
+      executor: {
+        // Deliberately ignores the AbortSignal and never resolves.
+        execute: () => new Promise<never>(() => {}),
+      },
+    });
+    promote(registry, ledger, manifest());
+    const started = Date.now();
+    const run = await orchestrator.run(
+      orchestrator.plan(task({ steps: [{ capability: 'text.extract', input: { text: 'hello' }, timeoutMs: 100 }] })),
+    );
+    expect(run.status).toBe('failed');
+    expect(run.steps[0]!.attempts[0]!.outcome).toBe('timeout');
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  it('never plans a disabled tool', async () => {
+    const ledger = new EvidenceLedger();
+    const registry = new ToolRegistry(ledger, { operators: ['ops'] });
+    const orchestrator = new Orchestrator({ registry, ledger, executor: executor({}) });
+    promote(registry, ledger, manifest());
+    const operator = ledger.append({
+      kind: 'operator',
+      phase: 'verified',
+      subject: 'acme/extractor',
+      artifactDigest: null,
+      issuer: 'ops',
+    });
+    registry.transition({ id: 'acme/extractor', to: 'disabled', evidenceId: operator.id, actor: 'ops' });
+    const plan = orchestrator.plan(task());
+    expect(plan.steps[0]!.toolId).toBeNull();
+    expect(plan.refusals[0]!.reason).toMatch(/declared by acme\/extractor:disabled/);
+  });
 });

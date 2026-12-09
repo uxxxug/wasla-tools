@@ -9,6 +9,7 @@
 
 import type { ScanReport, ToolManifest, ToolRecord, ToolState, ToolKind } from './contracts.js';
 import { EvidenceError, EvidenceLedger } from './evidence.js';
+import { validateManifest } from './validate.js';
 
 export class RegistryError extends Error {
   constructor(
@@ -19,7 +20,10 @@ export class RegistryError extends Error {
       | 'ILLEGAL_TRANSITION'
       | 'EVIDENCE_REQUIRED'
       | 'DIGEST_UNCHANGED'
-      | 'TERMINAL_STATE',
+      | 'TERMINAL_STATE'
+      | 'ACTOR_REQUIRED'
+      | 'ACTOR_UNAUTHORIZED'
+      | 'INVALID_MANIFEST',
   ) {
     super(message);
     this.name = 'RegistryError';
@@ -58,12 +62,44 @@ export interface ListDiscrepancy {
   why: string;
 }
 
+export interface RegistryOptions {
+  /**
+   * Actors allowed to justify an `operator` transition (removal, rejection).
+   * Empty means no one is: an operator action is refused until the deployment
+   * names the humans who may take it. Fail-closed, like every other gate here.
+   */
+  operators?: string[];
+  /** Called after every mutation so a durable store can persist the new state. */
+  onChange?: () => void;
+}
+
 export class ToolRegistry {
   private readonly records = new Map<string, ToolRecord>();
+  private readonly operators: Set<string>;
 
-  constructor(private readonly ledger: EvidenceLedger) {}
+  constructor(
+    private readonly ledger: EvidenceLedger,
+    private readonly options: RegistryOptions = {},
+  ) {
+    this.operators = new Set(options.operators ?? []);
+  }
 
+  /**
+   * Registers a manifest, but only a valid one. Validation runs before the
+   * record is inserted, so a refused manifest leaves no half-registered state.
+   */
   register(manifest: ToolManifest): ToolRecord {
+    const problems = (() => {
+      try {
+        validateManifest(manifest);
+        return [] as string[];
+      } catch (error) {
+        return (error as { problems?: string[] }).problems ?? [String(error)];
+      }
+    })();
+    if (problems.length > 0) {
+      throw new RegistryError(`invalid manifest for ${String((manifest as { id?: string }).id)}: ${problems[0]}`, 'INVALID_MANIFEST');
+    }
     if (this.records.has(manifest.id)) {
       throw new RegistryError(`tool ${manifest.id} is already registered`, 'DUPLICATE_ID');
     }
@@ -74,7 +110,31 @@ export class ToolRegistry {
       history: [],
     };
     this.records.set(manifest.id, record);
+    this.options.onChange?.();
     return record;
+  }
+
+  /**
+   * Restores records from a durable snapshot. Each manifest is re-validated
+   * and every evidence id it points at must exist: a snapshot that lost
+   * evidence is refused rather than silently downgraded.
+   */
+  restore(records: readonly ToolRecord[]): void {
+    for (const candidate of records) {
+      const copy: ToolRecord = {
+        manifest: candidate.manifest,
+        state: candidate.state,
+        evidenceIds: [...candidate.evidenceIds],
+        history: [...candidate.history],
+        ...(candidate.scan ? { scan: candidate.scan } : {}),
+      };
+      validateManifest(copy.manifest);
+      if (this.records.has(copy.manifest.id)) {
+        throw new RegistryError(`duplicate id ${copy.manifest.id} in snapshot`, 'DUPLICATE_ID');
+      }
+      for (const evidenceId of copy.evidenceIds) this.ledger.get(evidenceId);
+      this.records.set(copy.manifest.id, copy);
+    }
   }
 
   get(id: string): ToolRecord {
@@ -108,7 +168,16 @@ export class ToolRegistry {
         'ILLEGAL_TRANSITION',
       );
     }
+    if (typeof input.actor !== 'string' || input.actor.trim().length === 0) {
+      throw new RegistryError('every transition needs the actor who took it', 'ACTOR_REQUIRED');
+    }
     const evidence = this.ledger.get(input.evidenceId);
+    if (evidence.kind === 'operator' && !this.operators.has(input.actor)) {
+      throw new RegistryError(
+        `actor "${input.actor}" is not an authorized operator for ${input.id}`,
+        'ACTOR_UNAUTHORIZED',
+      );
+    }
     if (evidence.subject !== input.id) {
       throw new RegistryError(
         `evidence ${evidence.id} belongs to ${evidence.subject}, not ${input.id}`,
@@ -127,9 +196,15 @@ export class ToolRegistry {
         'EVIDENCE_REQUIRED',
       );
     }
-    if ((input.to === 'available' || input.to === 'installed') && evidence.phase !== 'verified') {
+    if ((input.to === 'available' || input.to === 'installed' || input.to === 'scanning') && evidence.phase !== 'verified') {
       throw new RegistryError(
         `${record.state} -> ${input.to} needs verified evidence, got ${evidence.phase}`,
+        'EVIDENCE_REQUIRED',
+      );
+    }
+    if (input.to === 'accepted' && evidence.phase !== 'verified') {
+      throw new RegistryError(
+        `${record.state} -> accepted needs a verified scan, got ${evidence.phase}`,
         'EVIDENCE_REQUIRED',
       );
     }
@@ -152,12 +227,22 @@ export class ToolRegistry {
     });
     if (input.scan) record.scan = input.scan;
     if (input.to === 'rejected') record.scan = input.scan ?? record.scan;
+    this.options.onChange?.();
     return record;
   }
 
-  /** Removed and rejected records are kept for audit but never listed as usable. */
+  /**
+   * Only `available` is usable. `disabled` exists to take a tool out of
+   * service without destroying its record: a disabled tool must never be
+   * selected by the planner or executed.
+   */
   isUsable(record: ToolRecord): boolean {
-    return record.state === 'available' || record.state === 'disabled';
+    return record.state === 'available';
+  }
+
+  /** True when the record may be selected for execution. */
+  static usable(record: ToolRecord): boolean {
+    return record.state === 'available';
   }
 
   list(query: SearchQuery = {}): ToolRecord[] {

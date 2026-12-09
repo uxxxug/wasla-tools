@@ -5,6 +5,8 @@
 
 ## ٠. قبل البدء
 
+- اضبط `TOOL_PLANE_TOKEN` (رمز التحكّم) و`EVIDENCE_TOKEN` (رمز خطّ الاستيعاب) عند تشغيل الخدمة.
+  كل طلب يحمل `authorization: Bearer <token>`؛ لا مسار بلا رمز.
 - عيّن مصدر الحقيقة: المستودع الأصلي، الوسم أو الـcommit، وبصمة الأثر (`sha256:` أو `sha512-`).
 - لا تُستوعب أداة بوسم متغيّر (`latest`, `main`). المحوّل يرفضها.
 - سجّل الترخيص كما هو في المصدر، لا كما تكتبه صفحة README.
@@ -13,6 +15,7 @@
 
 ```bash
 curl -sS -X POST "$TOOL_PLANE/v1/tools" \
+  -H "authorization: Bearer $TOOL_PLANE_TOKEN" \
   -H 'content-type: application/json' \
   --data-binary @tool.json
 ```
@@ -25,14 +28,16 @@ curl -sS -X POST "$TOOL_PLANE/v1/tools" \
 شغّل فاحص الترخيص والثغرات خارج مستوى التحكّم، ثم أرسل الدليل:
 
 ```bash
-curl -sS -X POST "$TOOL_PLANE/v1/evidence" -H 'content-type: application/json' \
+curl -sS -X POST "$TOOL_PLANE/v1/evidence" \
+  -H "authorization: Bearer $EVIDENCE_TOKEN" -H 'content-type: application/json' \
   -d '{"kind":"scan","phase":"verified","subject":"acme/tool","artifactDigest":"sha256:…","issuer":"scanner:trivy","payload":{"license":"MIT","critical":0,"high":1}}'
 ```
 
 ثم الانتقال:
 
 ```bash
-curl -sS -X POST "$TOOL_PLANE/v1/tools/acme%2Ftool/transition" -H 'content-type: application/json' \
+curl -sS -X POST "$TOOL_PLANE/v1/tools/acme%2Ftool/transition" \
+  -H "authorization: Bearer $TOOL_PLANE_TOKEN" -H 'content-type: application/json' \
   -d '{"to":"accepted","evidenceId":"ev-…","actor":"reviewer:name"}'
 ```
 
@@ -43,11 +48,15 @@ curl -sS -X POST "$TOOL_PLANE/v1/tools/acme%2Ftool/transition" -H 'content-type:
 نفّذ خطة `installPlan` في runner معزول. ثم أرسل دليل `install` بالبصمة **التي قِستها**، لا التي قرأتها:
 
 ```bash
-curl -sS -X POST "$TOOL_PLANE/v1/evidence" -H 'content-type: application/json' \
+curl -sS -X POST "$TOOL_PLANE/v1/evidence" \
+  -H "authorization: Bearer $EVIDENCE_TOKEN" -H 'content-type: application/json' \
   -d '{"kind":"install","phase":"verified","subject":"acme/tool","artifactDigest":"sha256:…","issuer":"runner:r-1","payload":{"measuredBy":"sha256sum"}}'
 ```
 
 اختلاف البصمة عن البيان ⇒ الرفض. لا تُعدّل البيان ليطابق؛ أعِد الفحص.
+
+`issuer` يجب أن يكون من `EVIDENCE_ISSUERS` المعلنة عند تشغيل الخدمة؛ اسم مخترع يُرفض بـ`UNTRUSTED_EVIDENCE_ISSUER`.
+و`operator` (الإيقاف/الحذف) يحتاج رمز التحكّم وفاعلاً في `OPERATORS`.
 
 ## ٤. الإتاحة (available)
 

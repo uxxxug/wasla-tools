@@ -1,13 +1,29 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://wasla.dev/schemas/tool-manifest.v1.schema.json",
-  "title": "Wasla Tool Manifest v1",
-  "description": "A claim about an externally sourced tool. Nothing in this document is trusted until the registry holds evidence for the state it asserts.",
+  "$id": "https://wasla.dev/contracts/tools/tool-manifest.v1.schema.json",
+  "title": "Tool manifest v1",
+  "description": "A CLAIM about an externally sourced tool, published before the tool is ingested. Nothing in this document is a fact: a field is trusted only once the registry holds evidence for the state asserted about it (ADR 0025).",
   "type": "object",
   "additionalProperties": false,
-  "required": ["id", "name", "kind", "version", "source", "capabilities", "runtime", "secrets", "localPatches", "tests", "ingestedAt"],
+  "required": [
+    "id",
+    "name",
+    "kind",
+    "version",
+    "source",
+    "capabilities",
+    "runtime",
+    "secrets",
+    "localPatches",
+    "tests",
+    "ingestedAt"
+  ],
   "properties": {
-    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9._-]*$", "description": "<source-owner>/<name>" },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9._-]*$",
+      "description": "<source-owner>/<name>; stable for the life of the record"
+    },
     "name": { "type": "string", "minLength": 1 },
     "kind": {
       "type": "string",
@@ -20,8 +36,16 @@
       "required": ["url", "ref", "digest", "license", "vendor"],
       "properties": {
         "url": { "type": "string", "pattern": "^https://" },
-        "ref": { "type": "string", "minLength": 1, "description": "commit, tag or digest; a mutable 'latest' is refused by the adapter" },
-        "digest": { "type": "string", "minLength": 12, "description": "sha256:… or sha512-… of the exact artifact" },
+        "ref": {
+          "type": "string",
+          "minLength": 1,
+          "description": "commit, tag or image digest; a mutable 'latest' is refused by the adapter, not stored"
+        },
+        "digest": {
+          "type": "string",
+          "minLength": 12,
+          "description": "sha256:… or sha512-… of the exact artifact that will be run"
+        },
         "license": { "type": "string", "minLength": 1 },
         "vendor": { "type": "string", "minLength": 1 }
       }
@@ -29,6 +53,7 @@
     "capabilities": {
       "type": "array",
       "minItems": 1,
+      "description": "What the products may ask for. Selection is by this contract, never by tool name or vendor description.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -49,13 +74,18 @@
       "properties": {
         "memoryMb": { "type": "integer", "minimum": 16 },
         "cpus": { "type": "number", "minimum": 0.1 },
-        "network": { "type": "array", "items": { "type": "string" } },
+        "network": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Empty means no outbound network; isolation policy defaults to none"
+        },
         "writablePaths": { "type": "array", "items": { "type": "string" } },
         "privileged": { "type": "boolean" }
       }
     },
     "secrets": {
       "type": "array",
+      "description": "Logical names only. A secret VALUE never appears in a manifest, a record, or an evidence payload.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -67,7 +97,11 @@
         }
       }
     },
-    "localPatches": { "type": "array", "items": { "type": "string" } },
+    "localPatches": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Paths that diverge from upstream; a non-empty list keeps the artifact away from the reviewed digest"
+    },
     "tests": {
       "type": "array",
       "items": {
@@ -82,5 +116,34 @@
       }
     },
     "ingestedAt": { "type": "string", "format": "date" }
-  }
+  },
+  "examples": [
+    {
+      "id": "acme/extractor",
+      "name": "extractor",
+      "kind": "cli",
+      "version": "1.2.3",
+      "source": {
+        "url": "https://github.com/acme/extractor/releases/download/v1.2.3/extractor-linux-amd64",
+        "ref": "v1.2.3",
+        "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "license": "MIT",
+        "vendor": "acme"
+      },
+      "capabilities": [
+        {
+          "name": "text.extract",
+          "version": "1.0.0",
+          "input": { "type": "object", "required": ["text"] },
+          "output": { "type": "object", "required": ["text", "length"] },
+          "sideEffects": "none"
+        }
+      ],
+      "runtime": { "memoryMb": 256, "cpus": 1, "network": [], "writablePaths": [], "privileged": false },
+      "secrets": [],
+      "localPatches": [],
+      "tests": [{ "name": "upstream", "command": "npm test", "lastResult": "pass" }],
+      "ingestedAt": "2026-12-09"
+    }
+  ]
 }
