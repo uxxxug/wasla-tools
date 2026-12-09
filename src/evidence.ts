@@ -90,13 +90,31 @@ export interface AppendInput {
   payload?: Record<string, unknown>;
 }
 
+export interface LedgerOptions {
+  /** Records restored from a durable snapshot, oldest first. */
+  records?: readonly EvidenceRecord[];
+  /** Called after every append so a durable store can persist the new state. */
+  onChange?: () => void;
+}
+
 /**
  * Append-only ledger. `verify()` recomputes the whole chain, so deleting,
- * reordering or editing any record is detectable.
+ * reordering or editing any record is detectable. Restoring from a snapshot
+ * re-verifies the chain before the ledger is usable: a corrupted file is
+ * refused, never trusted.
  */
 export class EvidenceLedger {
   private readonly records: EvidenceRecord[] = [];
   private readonly byId = new Map<string, EvidenceRecord>();
+
+  constructor(private readonly options: LedgerOptions = {}) {
+    for (const record of options.records ?? []) {
+      if (this.byId.has(record.id)) throw new EvidenceError(`duplicate evidence id ${record.id}`, 'CHAIN_BROKEN');
+      this.records.push(record);
+      this.byId.set(record.id, record);
+    }
+    if (this.records.length > 0) this.verify();
+  }
 
   append(input: AppendInput): EvidenceRecord {
     const payload = input.payload ?? {};
@@ -115,6 +133,7 @@ export class EvidenceLedger {
     const record: EvidenceRecord = { id: `ev-${randomUUID()}`, ...body, hash, prevHash: prev?.hash ?? null };
     this.records.push(record);
     this.byId.set(record.id, record);
+    this.options.onChange?.();
     return record;
   }
 
@@ -126,6 +145,14 @@ export class EvidenceLedger {
 
   all(): readonly EvidenceRecord[] {
     return this.records;
+  }
+
+  /** Deep copy for a durable snapshot; callers cannot mutate the live chain. */
+  snapshot(): EvidenceRecord[] {
+    return this.records.map((record) => ({
+      ...record,
+      payload: structuredClone(record.payload),
+    }));
   }
 
   /** Throws on the first structural defect; returns the record count on success. */

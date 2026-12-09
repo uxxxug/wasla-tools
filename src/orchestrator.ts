@@ -29,6 +29,13 @@ export class ContractError extends Error {
   }
 }
 
+export class StepTimeoutError extends Error {
+  constructor(readonly timeoutMs: number) {
+    super(`step exceeded ${timeoutMs}ms`);
+    this.name = 'StepTimeoutError';
+  }
+}
+
 /** Enforces the JSON-schema subset declared in contracts.ts. Unknown keywords are refused, not ignored. */
 export function validateContract(schema: JsonSchema, value: unknown, path = '$'): void {
   if (schema.enum) {
@@ -255,7 +262,12 @@ export class Orchestrator {
         return record;
       }
 
-      const stepInput = step.index === 0 ? this.inputsOf(plan)[step.index] : previousOutput;
+      // A step that declares no input consumes the previous step's verified
+      // output; a step that declares one uses that input. This is what makes a
+      // chain expressible without letting a later step silently discard the
+      // bytes the caller bound at plan time.
+      const boundInput = this.inputsOf(plan)[step.index];
+      const stepInput = boundInput === undefined ? previousOutput : boundInput;
       try {
         validateContract(contract.input, stepInput, `$[${step.index}].input`);
       } catch (error) {
@@ -283,23 +295,43 @@ export class Orchestrator {
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), step.timeoutMs);
           try {
-            const result = await this.deps.executor.execute({
-              runId: record.id,
-              tool: candidate,
-              isolation: profile,
-              capability: step.capability,
-              input: stepInput,
-              timeoutMs: step.timeoutMs,
-              signal: controller.signal,
+            // The timeout is enforced here, not by trusting the executor. An
+            // executor that ignores the AbortSignal (or never settles) must
+            // still lose: the race rejects at the deadline, the controller is
+            // aborted, and the attempt is recorded as a timeout.
+            let raced: NodeJS.Timeout | undefined;
+            const deadline = new Promise<never>((_, reject) => {
+              raced = setTimeout(() => {
+                controller.abort();
+                reject(new StepTimeoutError(step.timeoutMs));
+              }, step.timeoutMs);
             });
+            const result = await Promise.race([
+              this.deps.executor.execute({
+                runId: record.id,
+                tool: candidate,
+                isolation: profile,
+                capability: step.capability,
+                input: stepInput,
+                timeoutMs: step.timeoutMs,
+                signal: controller.signal,
+              }),
+              deadline,
+            ]);
+            if (raced) clearTimeout(raced);
             clearTimeout(timer);
             const endedAt = this.nowIso();
             if (!result.ok) {
               stepRun.attempts.push({ toolId: candidate.manifest.id, startedAt, endedAt, outcome: 'failed', detail: result.detail });
               continue;
             }
+            const candidateContract =
+              candidate.manifest.capabilities.find((entry) => entry.name === step.capability) ?? contract;
             try {
-              validateContract(contract.output, result.output, `$[${step.index}].output`);
+              // Validate against the contract of the tool that actually ran,
+              // not the first candidate's: a fallback may ship different
+              // schemas for the same capability name.
+              validateContract(candidateContract.output, result.output, `$[${step.index}].output`);
             } catch (error) {
               stepRun.attempts.push({
                 toolId: candidate.manifest.id,
@@ -347,13 +379,14 @@ export class Orchestrator {
             settled = true;
           } catch (error) {
             clearTimeout(timer);
+            const timeout = (error as Error).name === 'StepTimeoutError';
             const aborted = (error as Error).name === 'AbortError' || controller.signal.aborted;
             stepRun.attempts.push({
               toolId: candidate.manifest.id,
               startedAt,
               endedAt: this.nowIso(),
-              outcome: aborted ? 'timeout' : 'failed',
-              detail: aborted ? `timed out after ${step.timeoutMs}ms` : (error as Error).message,
+              outcome: timeout || aborted ? 'timeout' : 'failed',
+              detail: timeout || aborted ? `timed out after ${step.timeoutMs}ms` : (error as Error).message,
             });
           }
         }

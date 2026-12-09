@@ -33,5 +33,9 @@ jobs:
         run: npm run typecheck
       - name: Tests
         run: npm test
+      - name: Build
+        # The compiled output is what a deployment runs; a green typecheck that
+        # never emits does not prove the build works.
+        run: npm run build
       - name: Documentation gate
         run: npm run check:docs
