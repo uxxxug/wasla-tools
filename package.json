@@ -1,0 +1,19 @@
+{
+  "name": "@wasla/tool-plane",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Wasla Tool Plane — registry, ingestion adapters, isolation policy, evidence gate and task orchestrator for externally sourced tools. Control plane only; execution adapters run outside Core.",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node dist/server.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.9"
+  }
+}

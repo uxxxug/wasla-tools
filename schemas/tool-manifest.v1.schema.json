@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wasla.dev/schemas/tool-manifest.v1.schema.json",
+  "title": "Wasla Tool Manifest v1",
+  "description": "A claim about an externally sourced tool. Nothing in this document is trusted until the registry holds evidence for the state it asserts.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "name", "kind", "version", "source", "capabilities", "runtime", "secrets", "localPatches", "tests", "ingestedAt"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9._-]*$", "description": "<source-owner>/<name>" },
+    "name": { "type": "string", "minLength": 1 },
+    "kind": {
+      "type": "string",
+      "enum": ["oci-image", "wasm", "cli", "npm", "pypi", "mcp", "http-openapi", "connector"]
+    },
+    "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+" },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url", "ref", "digest", "license", "vendor"],
+      "properties": {
+        "url": { "type": "string", "pattern": "^https://" },
+        "ref": { "type": "string", "minLength": 1, "description": "commit, tag or digest; a mutable 'latest' is refused by the adapter" },
+        "digest": { "type": "string", "minLength": 12, "description": "sha256:… or sha512-… of the exact artifact" },
+        "license": { "type": "string", "minLength": 1 },
+        "vendor": { "type": "string", "minLength": 1 }
+      }
+    },
+    "capabilities": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "version", "input", "output", "sideEffects"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z0-9]+(\\.[a-z0-9-]+)+$" },
+          "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
+          "input": { "type": "object" },
+          "output": { "type": "object" },
+          "sideEffects": { "type": "string", "enum": ["none", "read", "write", "external"] }
+        }
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["memoryMb", "cpus", "network", "writablePaths", "privileged"],
+      "properties": {
+        "memoryMb": { "type": "integer", "minimum": 16 },
+        "cpus": { "type": "number", "minimum": 0.1 },
+        "network": { "type": "array", "items": { "type": "string" } },
+        "writablePaths": { "type": "array", "items": { "type": "string" } },
+        "privileged": { "type": "boolean" }
+      }
+    },
+    "secrets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "required", "scope"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]*$" },
+          "required": { "type": "boolean" },
+          "scope": { "type": "string" }
+        }
+      }
+    },
+    "localPatches": { "type": "array", "items": { "type": "string" } },
+    "tests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "command"],
+        "properties": {
+          "name": { "type": "string" },
+          "command": { "type": "string" },
+          "lastResult": { "type": "string", "enum": ["pass", "fail", "unknown"] }
+        }
+      }
+    },
+    "ingestedAt": { "type": "string", "format": "date" }
+  }
+}

@@ -1,0 +1,226 @@
+/**
+ * Tool registry.
+ *
+ * Section 5.3 of the mandate: a searchable registry that separates "a tool is
+ * in the repository" from "a tool is available to use". The state machine is
+ * the separation: `accepted` means reviewed, `available` means proven to run,
+ * and the gap between them cannot be crossed without evidence.
+ */
+
+import type { ScanReport, ToolManifest, ToolRecord, ToolState, ToolKind } from './contracts.js';
+import { EvidenceError, EvidenceLedger } from './evidence.js';
+
+export class RegistryError extends Error {
+  constructor(
+    message: string,
+    readonly code:
+      | 'DUPLICATE_ID'
+      | 'UNKNOWN_TOOL'
+      | 'ILLEGAL_TRANSITION'
+      | 'EVIDENCE_REQUIRED'
+      | 'DIGEST_UNCHANGED'
+      | 'TERMINAL_STATE',
+  ) {
+    super(message);
+    this.name = 'RegistryError';
+  }
+}
+
+/**
+ * Allowed transitions. Each target lists the evidence kinds that must exist for
+ * the same tool id before the transition is accepted.
+ */
+export const TRANSITIONS: Record<ToolState, Partial<Record<ToolState, EvidenceKind[]>>> = {
+  discovered: { scanning: ['source-identified'], removed: ['operator'] },
+  scanning: { accepted: ['scan'], rejected: ['scan'], removed: ['operator'] },
+  accepted: { installed: ['install'], rejected: ['operator'], removed: ['operator'] },
+  installed: { available: ['healthcheck'], removed: ['operator'] },
+  available: { disabled: ['operator'], removed: ['operator'] },
+  disabled: { available: ['healthcheck'], removed: ['operator'] },
+  rejected: {},
+  removed: {},
+};
+
+type EvidenceKind = 'source-identified' | 'scan' | 'install' | 'healthcheck' | 'execution' | 'operator' | 'refusal';
+
+export interface SearchQuery {
+  text?: string;
+  kind?: ToolKind;
+  state?: ToolState | ToolState[];
+  /** Return tools whose licence verdict is at most this risk. */
+  maxRisk?: 'low' | 'medium' | 'high' | 'critical';
+  capability?: string;
+}
+
+export interface ListDiscrepancy {
+  id: string;
+  claim: string;
+  why: string;
+}
+
+export class ToolRegistry {
+  private readonly records = new Map<string, ToolRecord>();
+
+  constructor(private readonly ledger: EvidenceLedger) {}
+
+  register(manifest: ToolManifest): ToolRecord {
+    if (this.records.has(manifest.id)) {
+      throw new RegistryError(`tool ${manifest.id} is already registered`, 'DUPLICATE_ID');
+    }
+    const record: ToolRecord = {
+      manifest,
+      state: 'discovered',
+      evidenceIds: [],
+      history: [],
+    };
+    this.records.set(manifest.id, record);
+    return record;
+  }
+
+  get(id: string): ToolRecord {
+    const record = this.records.get(id);
+    if (!record) throw new RegistryError(`unknown tool ${id}`, 'UNKNOWN_TOOL');
+    return record;
+  }
+
+  /**
+   * Moves a tool to `next`, recording the evidence that justifies it.
+   *
+   * The transition is refused when:
+   *  - the pair is not in TRANSITIONS;
+   *  - the required evidence kind is absent;
+   *  - the evidence belongs to another tool;
+   *  - for `install`, the evidenced digest differs from the manifest digest.
+   */
+  transition(input: {
+    id: string;
+    to: ToolState;
+    evidenceId: string;
+    actor: string;
+    at?: string;
+    scan?: ScanReport;
+  }): ToolRecord {
+    const record = this.get(input.id);
+    const allowed = TRANSITIONS[record.state][input.to];
+    if (!allowed) {
+      throw new RegistryError(
+        `${record.state} -> ${input.to} is not an allowed transition for ${input.id}`,
+        'ILLEGAL_TRANSITION',
+      );
+    }
+    const evidence = this.ledger.get(input.evidenceId);
+    if (evidence.subject !== input.id) {
+      throw new RegistryError(
+        `evidence ${evidence.id} belongs to ${evidence.subject}, not ${input.id}`,
+        'EVIDENCE_REQUIRED',
+      );
+    }
+    if (!allowed.includes(evidence.kind as EvidenceKind)) {
+      throw new RegistryError(
+        `${record.state} -> ${input.to} needs ${allowed.join('|')}, got ${evidence.kind}`,
+        'EVIDENCE_REQUIRED',
+      );
+    }
+    if (evidence.kind === 'install' && evidence.artifactDigest !== record.manifest.source.digest) {
+      throw new RegistryError(
+        `install evidence is for ${evidence.artifactDigest}, manifest claims ${record.manifest.source.digest}`,
+        'EVIDENCE_REQUIRED',
+      );
+    }
+    if ((input.to === 'available' || input.to === 'installed') && evidence.phase !== 'verified') {
+      throw new RegistryError(
+        `${record.state} -> ${input.to} needs verified evidence, got ${evidence.phase}`,
+        'EVIDENCE_REQUIRED',
+      );
+    }
+    if (input.to === 'scanning' && evidence.artifactDigest !== record.manifest.source.digest) {
+      throw new RegistryError(
+        `source evidence is for ${evidence.artifactDigest}, manifest claims ${record.manifest.source.digest}`,
+        'EVIDENCE_REQUIRED',
+      );
+    }
+
+    const from = record.state;
+    record.state = input.to;
+    record.evidenceIds.push(evidence.id);
+    record.history.push({
+      at: input.at ?? new Date().toISOString(),
+      from,
+      to: input.to,
+      evidenceId: evidence.id,
+      actor: input.actor,
+    });
+    if (input.scan) record.scan = input.scan;
+    if (input.to === 'rejected') record.scan = input.scan ?? record.scan;
+    return record;
+  }
+
+  /** Removed and rejected records are kept for audit but never listed as usable. */
+  isUsable(record: ToolRecord): boolean {
+    return record.state === 'available' || record.state === 'disabled';
+  }
+
+  list(query: SearchQuery = {}): ToolRecord[] {
+    const states = query.state === undefined ? undefined : Array.isArray(query.state) ? query.state : [query.state];
+    return [...this.records.values()].filter((record) => {
+      if (query.kind && record.manifest.kind !== query.kind) return false;
+      if (states && !states.includes(record.state)) return false;
+      if (query.capability && !record.manifest.capabilities.some((capability) => capability.name === query.capability)) {
+        return false;
+      }
+      if (query.maxRisk && record.scan) {
+        const order = ['low', 'medium', 'high', 'critical'];
+        const recordRisk = record.scan.verdict === 'pass' ? 'low' : record.scan.verdict === 'review' ? 'high' : 'critical';
+        if (order.indexOf(recordRisk) > order.indexOf(query.maxRisk)) return false;
+      }
+      if (query.text) {
+        const haystack = [
+          record.manifest.id,
+          record.manifest.name,
+          record.manifest.capabilities.map((capability) => capability.name).join(' '),
+          record.manifest.source.license,
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(query.text.toLowerCase())) return false;
+      }
+      return true;
+    });
+  }
+
+  /**
+   * Section 5.1/5.3: the gap between "present in the repository" and "usable"
+   * must be reportable, not implied. This lists every record whose own manifest
+   * claims something its evidence does not support.
+   */
+  discrepancies(): ListDiscrepancy[] {
+    const out: ListDiscrepancy[] = [];
+    for (const record of this.records.values()) {
+      const { manifest, state } = record;
+      if (state === 'accepted' && !record.scan) {
+        out.push({ id: manifest.id, claim: 'accepted', why: 'no scan report stored on the record' });
+      }
+      if ((state === 'installed' || state === 'available') && !record.evidenceIds.length) {
+        out.push({ id: manifest.id, claim: state, why: 'no evidence ids recorded' });
+      }
+      if (state === 'available' && !record.history.some((entry) => entry.to === 'available')) {
+        out.push({ id: manifest.id, claim: 'available', why: 'no transition into available' });
+      }
+      if (manifest.localPatches.length > 0 && !record.scan) {
+        out.push({ id: manifest.id, claim: 'patched locally', why: 'no scan of the patched artifact' });
+      }
+    }
+    return out;
+  }
+
+  /** Verifies every evidence record the registry points at, then the chain. */
+  audit(): { records: number; chainLength: number } {
+    for (const record of this.records.values()) {
+      for (const evidenceId of record.evidenceIds) this.ledger.get(evidenceId);
+    }
+    const chainLength = this.ledger.verify();
+    return { records: this.records.size, chainLength };
+  }
+}
+
+export { EvidenceError };

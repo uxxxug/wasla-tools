@@ -1,0 +1,44 @@
+{
+  "tool": {
+    "id": "acme/extractor",
+    "state": "available"
+  },
+  "requested": {
+    "memoryMb": 2048,
+    "cpus": 4
+  },
+  "granted": {
+    "memoryMb": 2048,
+    "cpus": 2,
+    "risk": "medium",
+    "network": "none",
+    "filesystem": "workspace"
+  },
+  "installPlan": [
+    "fetch",
+    "verify",
+    "probe"
+  ],
+  "registryAudit": {
+    "records": 1,
+    "chainLength": 5
+  },
+  "discrepancies": [],
+  "run": {
+    "status": "verified",
+    "result": {
+      "text": "wasla",
+      "length": 5
+    },
+    "attempts": 1
+  },
+  "negativeControl": {
+    "status": "failed",
+    "failure": "every candidate failed for text.extract",
+    "detail": "measured digest sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb is not the evidenced sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "evidenceRecords": 5,
+  "evidencePhases": [
+    "verified"
+  ]
+}

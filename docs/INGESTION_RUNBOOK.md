@@ -1,0 +1,80 @@
+# دليل استيعاب أداة — خطوة بخطوة
+
+> كل خطوة تنتج دليلاً. لا تُنقل أداة إلى `available` قبل أن يوجد دليل `healthcheck` بحالة `verified`
+> لبصمة الأثر نفسها التي راجعتها.
+
+## ٠. قبل البدء
+
+- عيّن مصدر الحقيقة: المستودع الأصلي، الوسم أو الـcommit، وبصمة الأثر (`sha256:` أو `sha512-`).
+- لا تُستوعب أداة بوسم متغيّر (`latest`, `main`). المحوّل يرفضها.
+- سجّل الترخيص كما هو في المصدر، لا كما تكتبه صفحة README.
+
+## ١. التسجيل (discovered)
+
+```bash
+curl -sS -X POST "$TOOL_PLANE/v1/tools" \
+  -H 'content-type: application/json' \
+  --data-binary @tool.json
+```
+
+الرد يحمل `installPlan` (خطوات `fetch/verify/install/run/probe` بأوامرها وتوقّعاتها) و`isolation`
+(تصنيف المخاطر وملف العزل). اقرأ `isolation.reasons` قبل أيّ شيء آخر: هي تفسير التصنيف.
+
+## ٢. الفحص (scanning → accepted|rejected)
+
+شغّل فاحص الترخيص والثغرات خارج مستوى التحكّم، ثم أرسل الدليل:
+
+```bash
+curl -sS -X POST "$TOOL_PLANE/v1/evidence" -H 'content-type: application/json' \
+  -d '{"kind":"scan","phase":"verified","subject":"acme/tool","artifactDigest":"sha256:…","issuer":"scanner:trivy","payload":{"license":"MIT","critical":0,"high":1}}'
+```
+
+ثم الانتقال:
+
+```bash
+curl -sS -X POST "$TOOL_PLANE/v1/tools/acme%2Ftool/transition" -H 'content-type: application/json' \
+  -d '{"to":"accepted","evidenceId":"ev-…","actor":"reviewer:name"}'
+```
+
+`scan.verdict = block` أو ترخيص غير متوافق ⇒ `rejected`، ويبقى السجلّ للتدقيق.
+
+## ٣. التثبيت (installed)
+
+نفّذ خطة `installPlan` في runner معزول. ثم أرسل دليل `install` بالبصمة **التي قِستها**، لا التي قرأتها:
+
+```bash
+curl -sS -X POST "$TOOL_PLANE/v1/evidence" -H 'content-type: application/json' \
+  -d '{"kind":"install","phase":"verified","subject":"acme/tool","artifactDigest":"sha256:…","issuer":"runner:r-1","payload":{"measuredBy":"sha256sum"}}'
+```
+
+اختلاف البصمة عن البيان ⇒ الرفض. لا تُعدّل البيان ليطابق؛ أعِد الفحص.
+
+## ٤. الإتاحة (available)
+
+بعد `probe` ناجح فعلاً:
+
+```bash
+curl -sS -X POST "$TOOL_PLANE/v1/evidence" -H 'content-type: application/json' \
+  -d '{"kind":"healthcheck","phase":"verified","subject":"acme/tool","artifactDigest":"sha256:…","issuer":"runner:r-1","payload":{"probe":"--version","stdout":"1.2.3"}}'
+```
+
+## ٥. التعطيل والإزالة
+
+- `disabled`: دليل `operator` — يوقف الاستخدام مع إبقاء السجلّ.
+- `removed`: دليل `operator` — نهائي لهذا السجلّ.
+
+## ٦. التشغيل عبر المنسّق
+
+```bash
+curl -sS -X POST "$TOOL_PLANE/v1/plans" -H 'content-type: application/json' \
+  -d '{"id":"t-1","goal":"استخراج نصّ","steps":[{"capability":"text.extract","input":{"text":"…"}}]}'
+```
+
+ثم `POST /v1/plans/<id>/runs`. النتيجة `verified` تعني: مخرج يطابق العقد + بصمة مطابقة + دليل مسجّل.
+أيّ شيء آخر (`failed`, `blocked`, `unresolved`) ليس نجاحاً ولا يُعرض كنجاح.
+
+## ٧. ما لا يفعله هذا الدليل
+
+- لا يثبت أن العزل يعمل على مضيف حقيقي: يحتاج runner فعلياً واختبارات هروب.
+- لا يغطّي تحديثاً كاسراً: التحديث يحتاج سجلّ إصدار جديد وبصمة جديدة ودورة كاملة ثانية.
+- لا يجيز تشغيل أداة برخصة copyleft في مسار يخدم مستخدمين قبل قرار مالك.
