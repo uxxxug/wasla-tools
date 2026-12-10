@@ -20,6 +20,12 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: chore(deps)
+    # @types/node tracks the oldest Node line CI runs (22), not the newest
+    # release: types for a newer major would let code use APIs that do not
+    # exist at runtime. Raise this together with node-version in ci.yml.
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       npm-security:
         applies-to: security-updates

@@ -74,3 +74,15 @@ and state survives a restart. See `docs/TOOL_PLANE.md` §8 for the untested list
   Nothing merges automatically; each PR is reviewed and verified by hand.
 - Dependabot vulnerability alerts and automated security fixes are enabled on
   this repository (read back as `enabled: true` on 2026-12-10).
+
+## Toolchain
+
+- TypeScript 7 (`^7.0.2`). `tsconfig.build.json` sets `rootDir: "src"`
+  explicitly, as TypeScript 7 requires (TS5011). The `dist/` layout is
+  unchanged (36 files), and the emitted JavaScript is byte-identical to
+  TypeScript 5.7.
+- vitest 5 (`^5.1.2`) needs Node `^22.12 || ^24 || >=26` for development. CI
+  runs Node 22. The runtime `engines` field (`>=20`) describes
+  `node dist/server.js`, not the dev tooling.
+- `@types/node` stays on the 22 line to match the CI runtime. Dependabot
+  ignores its majors until `node-version` in `ci.yml` moves (2026-12-10).
