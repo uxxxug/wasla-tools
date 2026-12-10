@@ -127,7 +127,15 @@ function remoteExecutor(options: ServerOptions): Executor {
           'content-type': 'application/json',
           ...(options.runnerToken ? { authorization: `Bearer ${options.runnerToken}` } : {}),
         },
-        body: JSON.stringify({ runId, toolId: tool.manifest.id, capability, input, isolation, timeoutMs }),
+        body: JSON.stringify({
+          runId,
+          toolId: tool.manifest.id,
+          capability,
+          input,
+          isolation,
+          timeoutMs,
+          expectedDigest: tool.manifest.source.digest,
+        }),
         signal,
       });
       const body = (await response.json().catch(() => ({}))) as {
