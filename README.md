@@ -8,7 +8,7 @@ execute tools and does not announce success without evidence.
 ```bash
 npm ci
 npm run typecheck
-npm test          # 89 tests
+npm test          # 102 tests
 npm run check:docs
 ```
 
@@ -59,6 +59,6 @@ sandbox.
 
 ## Status
 
-Prototype, tested locally (89 tests, typecheck + build clean). Not deployed, no
+Prototype, tested locally (102 tests, typecheck + build clean). Not deployed, no
 real scan performed, no container/VM runner. The HTTP surface is authenticated
 and state survives a restart. See `docs/TOOL_PLANE.md` §8 for the untested list.

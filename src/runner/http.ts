@@ -20,6 +20,8 @@ export interface RunnerServerOptions {
   token: string;
   executor: Executor;
   maxBodyBytes?: number;
+  /** Upper bound on a requested timeout; a larger request is refused, not clamped. Default 300000. */
+  maxTimeoutMs?: number;
 }
 
 function sameToken(given: string | undefined, expected: string): boolean {
@@ -52,6 +54,7 @@ export function createRunnerServer(options: RunnerServerOptions) {
     throw new Error('runner token must be set and at least 16 characters');
   }
   const limit = options.maxBodyBytes ?? 256 * 1024;
+  const maxTimeoutMs = options.maxTimeoutMs ?? 300_000;
 
   const server = createServer(async (req, res) => {
     if (req.method === 'GET' && req.url === '/healthz') {
@@ -76,6 +79,7 @@ export function createRunnerServer(options: RunnerServerOptions) {
       input?: unknown;
       isolation?: IsolationProfile;
       timeoutMs?: number;
+      expectedDigest?: string;
     };
     try {
       body = (await readJson(req, limit)) as typeof body;
@@ -92,17 +96,28 @@ export function createRunnerServer(options: RunnerServerOptions) {
     if (!body.isolation || typeof body.isolation !== 'object') {
       return send(res, 400, { error: 'invalid_request', message: 'isolation profile is required' });
     }
-    if (typeof body.timeoutMs !== 'number' || body.timeoutMs <= 0) {
+    if (typeof body.timeoutMs !== 'number' || !Number.isFinite(body.timeoutMs) || body.timeoutMs <= 0) {
       return send(res, 400, { error: 'invalid_request', message: 'timeoutMs is required' });
     }
+    if (body.timeoutMs > maxTimeoutMs) {
+      return send(res, 400, { error: 'invalid_request', message: `timeoutMs exceeds the runner limit of ${maxTimeoutMs}` });
+    }
+    if (typeof body.expectedDigest !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(body.expectedDigest)) {
+      return send(res, 400, { error: 'invalid_request', message: 'expectedDigest (sha256:<64 hex>) is required' });
+    }
 
+    // A caller that goes away cancels the run: the child is killed instead of
+    // running on for a result nobody will read.
     const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableFinished) controller.abort();
+    });
     try {
       const result = await options.executor.execute({
         runId: body.runId,
         // Only the id matters to the command lookup; the control plane owns
         // the manifest and performs every contract/digest check.
-        tool: { manifest: { id: body.toolId } as ToolManifest, state: 'available', evidenceIds: [], history: [] } as ToolRecord,
+        tool: { manifest: { id: body.toolId, source: { digest: body.expectedDigest } } as ToolManifest, state: 'available', evidenceIds: [], history: [] } as ToolRecord,
         isolation: body.isolation,
         capability: body.capability,
         input: body.input,
