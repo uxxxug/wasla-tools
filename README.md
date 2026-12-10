@@ -62,3 +62,15 @@ sandbox.
 Prototype, tested locally (102 tests, typecheck + build clean). Not deployed, no
 real scan performed, no container/VM runner. The HTTP surface is authenticated
 and state survives a restart. See `docs/TOOL_PLANE.md` §8 for the untested list.
+
+## Supply chain
+
+- Every action in `.github/workflows/ci.yml` is pinned to a full commit SHA with
+  its tag as a comment: `actions/checkout` v7.0.1 (`3d3c42e5…`) and
+  `actions/setup-node` v7.2.0 (`8fccf151…`), the same SHAs as the Wasla
+  repositories (2026-12-10).
+- `.github/dependabot.yml` opens weekly grouped minor/patch PRs for npm and
+  GitHub Actions, majors one by one, and security updates in their own group.
+  Nothing merges automatically; each PR is reviewed and verified by hand.
+- Dependabot vulnerability alerts and automated security fixes are enabled on
+  this repository (read back as `enabled: true` on 2026-12-10).

@@ -1,0 +1,46 @@
+# Dependabot for the tool plane. Same policy as the Wasla repositories
+# (wasla-core docs/governance/DEPENDENCY_POLICY.md):
+# * Dependabot PRs are never merged automatically. A human reviews each one,
+#   runs typecheck, tests, build and the doc gate, and records the decision
+#   in the PR.
+# * Minor and patch versions are grouped into one weekly PR per ecosystem;
+#   majors stay separate, each with its own breaking-change review.
+# * Security updates have their own group and do not wait for the schedule.
+# * Every action stays pinned to a full commit SHA with the tag as a comment.
+version: 2
+
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Asia/Riyadh
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore(deps)
+    groups:
+      npm-security:
+        applies-to: security-updates
+        patterns: ["*"]
+      npm-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Asia/Riyadh
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: chore(ci-deps)
+    groups:
+      actions-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+        patterns: ["*"]
