@@ -1,13 +1,14 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmdirSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { IsolationProfile, ToolRecord } from '../src/contracts.js';
-import { probeCgroupParent } from '../src/runner/cgroup.js';
+import { createRunCgroup, probeCgroupParent } from '../src/runner/cgroup.js';
 import { isNonPublicAddress, parseAllowlist } from '../src/runner/egress.js';
 import { sha256File } from '../src/runner/local.js';
+import { measureBaselines } from '../src/runner/rlimit.js';
 import { createSandboxRunner, sandboxAvailable, type SandboxRunnerOptions } from '../src/runner/sandbox.js';
 import {
   AUDIT_ARCH_X86_64,
@@ -163,7 +164,7 @@ function tool(digest: string): ToolRecord {
   return { manifest: { ...m, source: { ...m.source, digest } }, state: 'available', evidenceIds: [], history: [] } as ToolRecord;
 }
 
-async function run(body: string, prof: Partial<IsolationProfile> = {}, extra: Partial<SandboxRunnerOptions> = {}, timeoutMs = 20_000) {
+async function run(body: string, prof: Partial<IsolationProfile> = {}, extra: Partial<SandboxRunnerOptions> = {}, timeoutMs = 20_000, signal = new AbortController().signal) {
   const dir = mkdtempSync(join(tmpdir(), 'wasla-hard-'));
   const file = join(dir, 'tool.js');
   writeFileSync(file, body);
@@ -175,12 +176,20 @@ async function run(body: string, prof: Partial<IsolationProfile> = {}, extra: Pa
     capability: 'text.extract',
     input: { text: 'hi' },
     timeoutMs,
-    signal: new AbortController().signal,
+    signal,
   });
 }
 
 /** Low tier runs without cgroup outside production; with a delegated parent it gets one. */
 const cg = (): Partial<SandboxRunnerOptions> => (cgroupProbe.ok ? { cgroupParent } : {});
+
+// The no-cgroup (RLIMIT_DATA) mode needs the interpreter's measured
+// baseline: a once-per-process runner startup cost that the entry point
+// awaits before listening (SandboxExecutor.ready). Paid here, not by the
+// first test that happens to run without a cgroup.
+beforeAll(async () => {
+  if (works) await measureBaselines([process.execPath], { bwrapPath: '/usr/bin/bwrap', prlimitPath: '/usr/bin/prlimit' });
+}, 60_000);
 
 describe.runIf(works)('sandbox runner: seccomp is loaded and enforced', () => {
   it('runs under seccomp filter mode and attests the profile digest', async () => {
@@ -314,7 +323,11 @@ describe.runIf(works && cgroupProbe.ok)('sandbox runner: cgroup v2 limits and ac
     if (peak !== null) expect(peak).toBeLessThanOrEqual(16);
   });
 
+  // Test files run in parallel and share the cgroup parent, so these assert on
+  // THIS run's cgroup, never on the parent's whole listing (another file's
+  // run may legitimately be alive there at the same moment).
   it('kills detached descendants on timeout and leaves no cgroup behind', async () => {
+    const before = new Set(readdirSync(cgroupParent!));
     const r = await run(
       `require('child_process').spawn('/usr/bin/sleep',['60'],{detached:true,stdio:'ignore'}).unref();setInterval(()=>{},1000)`,
       { risk: 'medium' },
@@ -322,8 +335,54 @@ describe.runIf(works && cgroupProbe.ok)('sandbox runner: cgroup v2 limits and ac
       1_500,
     );
     expect(r.ok).toBe(false);
-    expect(r.detail).toMatch(/killed after/);
-    expect(readdirSync(cgroupParent!).filter((d) => d.startsWith('run-'))).toEqual([]);
+    expect(r.detail).toMatch(/killed after 1500ms$/);
+    const usage = r.facts?.cgroup as { removed: boolean; leak?: string; pidsPeak: number | null };
+    // rmdir succeeds only on an empty cgroup: removed proves the detached
+    // sleep (in its own session, outside the process group) is dead too.
+    expect(usage.removed, usage.leak).toBe(true);
+    expect(r.facts?.cleanupError).toBeUndefined();
+    if (usage.pidsPeak !== null) expect(usage.pidsPeak).toBeGreaterThanOrEqual(2);
+    expect(readdirSync(cgroupParent!).filter((d) => d.startsWith('run-run-hard-') && !before.has(d))).toEqual([]);
+  });
+
+  it('kills detached descendants on cancel and leaves no cgroup behind', async () => {
+    const before = new Set(readdirSync(cgroupParent!));
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 700);
+    const r = await run(
+      `require('child_process').spawn('/usr/bin/sleep',['60'],{detached:true,stdio:'ignore'}).unref();setInterval(()=>{},1000)`,
+      { risk: 'medium' },
+      opts(),
+      30_000,
+      controller.signal,
+    );
+    expect(r).toMatchObject({ ok: false, detail: 'cancelled' });
+    expect((r.facts?.cgroup as { removed: boolean }).removed).toBe(true);
+    expect(readdirSync(cgroupParent!).filter((d) => d.startsWith('run-run-hard-') && !before.has(d))).toEqual([]);
+  });
+
+  it('removes the cgroup after a tool exits with an error, with a descendant still running', async () => {
+    const before = new Set(readdirSync(cgroupParent!));
+    const r = await run(`require('child_process').spawn('/usr/bin/sleep',['60'],{detached:true,stdio:'ignore'}).unref();process.exit(7)`, { risk: 'medium' }, opts());
+    expect(r.ok).toBe(false);
+    expect(r.detail).toMatch(/^exit 7/);
+    expect((r.facts?.cgroup as { removed: boolean }).removed).toBe(true);
+    expect(readdirSync(cgroupParent!).filter((d) => d.startsWith('run-run-hard-') && !before.has(d))).toEqual([]);
+  });
+
+  it('reports a cgroup it cannot remove instead of dropping it silently', async () => {
+    // A child cgroup keeps the leaf non-empty, so rmdir fails (EBUSY) even
+    // though no process is left: teardown must say so, not give up quietly.
+    const cg = createRunCgroup(cgroupParent!, 'run-hard-leak', { memoryMb: 64, pids: 8, cpus: 1 }, undefined, 300);
+    mkdirSync(join(cg.dir, 'pin'));
+    try {
+      const usage = await cg.finish();
+      expect(usage.removed).toBe(false);
+      expect(usage.leak).toMatch(/not removed after 300ms: EBUSY/);
+    } finally {
+      rmdirSync(join(cg.dir, 'pin'));
+      rmdirSync(cg.dir);
+    }
   });
 
   it('a production runner runs a low-risk tool with every control on', async () => {

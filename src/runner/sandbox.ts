@@ -87,9 +87,10 @@ export interface SandboxRunnerOptions extends Omit<LocalRunnerOptions, 'launcher
   io?: { rbpsBytes?: number; wbpsBytes?: number; riops?: number; wiops?: number; required?: boolean };
   /**
    * Internal: per-interpreter RLIMIT_DATA baseline in MiB, used only without
-   * a cgroup (see rlimit.ts). Measured by createSandboxRunner.
+   * a cgroup (see rlimit.ts). Measured by createSandboxRunner, asynchronously:
+   * a run that needs it waits for it, and a failed measurement refuses the run.
    */
-  dataBaselineMb?: Map<string, number>;
+  dataBaselineMb?: Map<string, number> | Promise<Map<string, number>>;
   /** Internal: result of probing `cgroupParent` (set by createSandboxRunner). */
   cgroupProbe?: CgroupProbe;
 }
@@ -211,7 +212,14 @@ export function bwrapLauncher(options: SandboxRunnerOptions): Launcher {
 
     // Memory: memory.max with a cgroup; otherwise RLIMIT_DATA at the profile's
     // budget on top of the interpreter's measured reservation (rlimit.ts).
-    const baselineMb = memoryByCgroup ? 0 : interp ? options.dataBaselineMb?.get(interp) : 0;
+    let baselineMb: number | undefined = 0;
+    if (!memoryByCgroup && interp) {
+      try {
+        baselineMb = (await options.dataBaselineMb)?.get(interp);
+      } catch (error) {
+        return { refuse: `RLIMIT_DATA baseline measurement failed: ${(error as Error).message}` };
+      }
+    }
     if (baselineMb === undefined) return { refuse: `no measured RLIMIT_DATA baseline for interpreter ${interp}` };
     const dataLimitBytes = (isolation.memoryMb + baselineMb) * MIB;
 
@@ -258,7 +266,7 @@ export function bwrapLauncher(options: SandboxRunnerOptions): Launcher {
         setenv.push('--setenv', 'NO_PROXY', '', '--setenv', 'NODE_USE_ENV_PROXY', '1');
       }
     } catch (error) {
-      cgroup?.finish();
+      await cgroup?.finish();
       await release();
       return { refuse: `could not prepare the sandbox: ${(error as Error).message}` };
     }
@@ -323,7 +331,12 @@ export function bwrapLauncher(options: SandboxRunnerOptions): Launcher {
       killAll: () => cgroup?.kill(),
       finish: async () => {
         const facts: Record<string, unknown> = { seccompProfile: seccomp.name, tier: isolation.risk, production };
-        if (cgroup) facts.cgroup = cgroup.finish();
+        if (cgroup) {
+          const usage = await cgroup.finish();
+          facts.cgroup = usage;
+          // A cgroup that cannot be removed still holds a process of this run.
+          if (!usage.removed) facts.cleanupError = `run cgroup not released: ${usage.leak}`;
+        }
         else facts.cgroup = { unavailable: cgroupProbe.ok ? 'not created' : cgroupProbe.reason };
         facts.memory = memoryByCgroup
           ? { mode: 'cgroup', limitBytes: isolation.memoryMb * MIB }
@@ -338,7 +351,17 @@ export function bwrapLauncher(options: SandboxRunnerOptions): Launcher {
   };
 }
 
-export function createSandboxRunner(options: SandboxRunnerOptions): Executor {
+export interface SandboxExecutor extends Executor {
+  /**
+   * Settles when the runner is ready to run every configured command: the
+   * RLIMIT_DATA baselines (degraded no-cgroup mode only) are measured.
+   * Rejects when an interpreter cannot start under the search ceiling; the
+   * entry point awaits it before listening (fail closed).
+   */
+  ready: Promise<void>;
+}
+
+export function createSandboxRunner(options: SandboxRunnerOptions): SandboxExecutor {
   for (const [name, path] of [
     ['bwrap', options.bwrapPath ?? '/usr/bin/bwrap'],
     ['prlimit', options.prlimitPath ?? '/usr/bin/prlimit'],
@@ -359,5 +382,10 @@ export function createSandboxRunner(options: SandboxRunnerOptions): Executor {
     const interpreters = Object.values(options.commands).flatMap((c) => (typeof c.interpreter === 'string' && isAbsolute(c.interpreter) && existsSync(c.interpreter) ? [c.interpreter] : []));
     dataBaselineMb = measureBaselines(interpreters, { bwrapPath: options.bwrapPath ?? '/usr/bin/bwrap', prlimitPath: options.prlimitPath ?? '/usr/bin/prlimit' });
   }
-  return createLocalRunner({ ...options, launcher: bwrapLauncher({ ...options, cgroupProbe, dataBaselineMb }) });
+  const ready = Promise.resolve(dataBaselineMb).then(() => undefined);
+  // Observed here so a runner nobody awaits does not crash the process with
+  // an unhandled rejection; runs and `ready` still see the failure.
+  ready.catch(() => undefined);
+  const executor = createLocalRunner({ ...options, launcher: bwrapLauncher({ ...options, cgroupProbe, dataBaselineMb }) });
+  return Object.assign(executor, { ready });
 }

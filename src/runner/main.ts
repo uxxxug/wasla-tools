@@ -44,6 +44,8 @@ function positiveInt(env: NodeJS.ProcessEnv, name: string): number | undefined {
 
 export function runnerFromEnv(env: NodeJS.ProcessEnv = process.env) {
   const token = env.RUNNER_TOKEN ?? '';
+  // Cheap configuration errors first, before any sandbox probing.
+  if (token.length < 16) throw new Error('runner token must be set and at least 16 characters');
   const file = env.RUNNER_COMMANDS_FILE;
   if (!file) throw new Error('RUNNER_COMMANDS_FILE is required');
   const commands = JSON.parse(readFileSync(file, 'utf8')) as Record<string, RunnerCommand>;
@@ -58,6 +60,7 @@ export function runnerFromEnv(env: NodeJS.ProcessEnv = process.env) {
   const vm = env.RUNNER_VM_URL ? runnerClient({ url: env.RUNNER_VM_URL, token: env.RUNNER_VM_TOKEN }) : undefined;
   let mode: 'sandbox' | 'unisolated';
   let executor;
+  let ready: Promise<void> = Promise.resolve();
   if (sandboxAvailable()) {
     const sandbox = createSandboxRunner({
       commands,
@@ -73,6 +76,7 @@ export function runnerFromEnv(env: NodeJS.ProcessEnv = process.env) {
       },
       egress: { enabled: env.RUNNER_EGRESS === '1' || (production && env.RUNNER_EGRESS !== '0') },
     });
+    ready = sandbox.ready;
     executor = createTieredExecutor({ sandbox, vm, production });
     mode = 'sandbox';
   } else if (env.RUNNER_ALLOW_UNISOLATED === '1' && !production) {
@@ -82,15 +86,24 @@ export function runnerFromEnv(env: NodeJS.ProcessEnv = process.env) {
     throw new Error('sandbox (bwrap/prlimit/taskset) unavailable; refusing to start an unisolated runner');
   }
   const { server } = createRunnerServer({ token, executor });
-  return { server, mode, production, vm: Boolean(vm) };
+  return { server, mode, production, vm: Boolean(vm), ready };
 }
 
 const isMain = process.argv[1]?.endsWith('runner/main.js') || process.argv[1]?.endsWith('runner/main.ts');
 if (isMain) {
-  const { server, mode } = runnerFromEnv();
+  const { server, mode, ready } = runnerFromEnv();
   const port = Number(process.env.RUNNER_PORT ?? 9100);
   const host = process.env.RUNNER_HOST ?? '127.0.0.1';
-  server.listen(port, host, () => {
-    process.stdout.write(`${JSON.stringify({ msg: 'runner listening', host, port, mode })}\n`);
-  });
+  // Listen only once every configured command can run (fail closed).
+  ready.then(
+    () => {
+      server.listen(port, host, () => {
+        process.stdout.write(`${JSON.stringify({ msg: 'runner listening', host, port, mode })}\n`);
+      });
+    },
+    (error: Error) => {
+      process.stderr.write(`${JSON.stringify({ msg: 'runner refused to start', error: error.message })}\n`);
+      process.exit(1);
+    },
+  );
 }

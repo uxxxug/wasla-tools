@@ -334,11 +334,18 @@ export function createLocalRunner(options: LocalRunnerOptions): Executor {
         ({ ...redactSecrets(r, redact), measuredDigest, durationMs, enforcement, facts });
       const oom = (facts.cgroup as { oomKills?: number } | undefined)?.oomKills ?? 0;
 
+      // Resources that outlived the run (a cgroup that still holds a process)
+      // fail the run whatever the tool printed: its result cannot be trusted
+      // to be complete, and the operator must see the leak.
+      const cleanupError = typeof facts.cleanupError === 'string' ? facts.cleanupError : '';
       if (killedFor === 'timeout') {
-        return done({ ok: false, detail: `killed after ${timeoutMs}ms` });
+        return done({ ok: false, detail: `killed after ${timeoutMs}ms${cleanupError ? `; ${cleanupError}` : ''}` });
       }
       if (killedFor === 'cancelled') {
-        return done({ ok: false, detail: 'cancelled' });
+        return done({ ok: false, detail: `cancelled${cleanupError ? `; ${cleanupError}` : ''}` });
+      }
+      if (cleanupError) {
+        return done({ ok: false, detail: cleanupError });
       }
       if (measuredDigest !== expectedDigest) {
         return done({ ok: false, detail: `artifact changed during the run (${measuredDigest || 'unreadable'})` });

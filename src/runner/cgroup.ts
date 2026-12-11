@@ -34,6 +34,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 
 export const CGROUP_ROOT = '/sys/fs/cgroup';
 export const REQUIRED_CONTROLLERS = ['memory', 'pids', 'cpu'] as const;
@@ -103,16 +104,54 @@ export function probeCgroupParent(parent: string | undefined): CgroupProbe {
   }
 }
 
-function removeCgroup(dir: string): void {
+/**
+ * Synchronous removal of a cgroup that never held a run (the probe, or a
+ * leaf whose limits failed to apply). Returns whether it is gone.
+ */
+function removeCgroup(dir: string): boolean {
   for (let i = 0; i < 50; i += 1) {
     try {
-      if (!existsSync(dir)) return;
+      if (!existsSync(dir)) return true;
       rmdirSync(dir);
-      return;
+      return true;
     } catch {
-      // EBUSY while the last process is being reaped
+      // EBUSY while the probe shell is being reaped
       spawnSync('/bin/sleep', ['0.02']);
     }
+  }
+  return !existsSync(dir);
+}
+
+/** How long a run's teardown waits for its cgroup to empty and disappear. */
+export const CGROUP_TEARDOWN_MS = 10_000;
+
+/**
+ * Kills everything in a run's cgroup and removes it, without blocking the
+ * event loop. `rmdir` on a cgroup only succeeds once it holds no process, so
+ * a successful removal is itself the proof that no descendant survived.
+ * Returns `{ removed: false, reason }` instead of giving up silently.
+ */
+async function teardownRunCgroup(dir: string, kill: () => void, deadlineMs: number): Promise<{ removed: true } | { removed: false; reason: string }> {
+  const deadline = Date.now() + deadlineMs;
+  let lastError = '';
+  for (let attempt = 0; ; attempt += 1) {
+    if (!existsSync(dir)) return { removed: true };
+    const populated = !/populated 0/.test(tryRead(join(dir, 'cgroup.events')) ?? 'populated 0');
+    if (populated) {
+      // Re-issued on every attempt: a process that was mid-fork when the
+      // first kill landed is still in the cgroup and gets the next one.
+      kill();
+      lastError = 'cgroup still populated';
+    } else {
+      try {
+        rmdirSync(dir);
+        return { removed: true };
+      } catch (error) {
+        lastError = (error as NodeJS.ErrnoException).code ?? (error as Error).message;
+      }
+    }
+    if (Date.now() >= deadline) return { removed: false, reason: `${dir} not removed after ${deadlineMs}ms: ${lastError}` };
+    await delay(Math.min(100, 10 * (attempt + 1)));
   }
 }
 
@@ -183,14 +222,21 @@ export interface CgroupUsage {
   limits: { memoryMaxBytes: number; pidsMax: number; cpuMax: string };
   /** Present when the run had io.max limits. */
   io?: IoUsage;
+  /**
+   * The run's leaf cgroup was removed. `rmdir` only succeeds on an empty
+   * cgroup, so `true` proves that no process of the run outlived it.
+   */
+  removed: boolean;
+  /** Why the cgroup could not be removed (`removed: false` only). */
+  leak?: string;
 }
 
 export interface RunCgroup {
   dir: string;
   procsFile: string;
   kill(): void;
-  /** Reads accounting, kills anything left, removes the cgroup. */
-  finish(): CgroupUsage;
+  /** Reads accounting, kills anything left, removes the cgroup (reports `removed`). */
+  finish(): Promise<CgroupUsage>;
 }
 
 function num(text: string | undefined): number | null {
@@ -221,7 +267,7 @@ function tryRead(path: string): string | undefined {
 }
 
 /** Creates a leaf cgroup for one run with limits written before anything joins it. Throws on any failure. */
-export function createRunCgroup(parent: string, runId: string, limits: CgroupLimits, io?: IoLimits): RunCgroup {
+export function createRunCgroup(parent: string, runId: string, limits: CgroupLimits, io?: IoLimits, teardownMs = CGROUP_TEARDOWN_MS): RunCgroup {
   const safe = runId.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 64);
   const dir = join(parent, `run-${safe}-${randomUUID().slice(0, 8)}`);
   mkdirSync(dir);
@@ -259,21 +305,20 @@ export function createRunCgroup(parent: string, runId: string, limits: CgroupLim
     dir,
     procsFile: join(dir, 'cgroup.procs'),
     kill,
-    finish(): CgroupUsage {
+    async finish(): Promise<CgroupUsage> {
       const usage: CgroupUsage = {
         memoryPeakBytes: num(tryRead(join(dir, 'memory.peak'))),
         oomKills: num(keyed(join(dir, 'memory.events')).oom_kill) ?? 0,
         pidsPeak: num(tryRead(join(dir, 'pids.peak'))),
         cpuUsageUsec: num(keyed(join(dir, 'cpu.stat')).usage_usec),
         limits: { memoryMaxBytes, pidsMax: limits.pids, cpuMax },
+        removed: false,
       };
       if (io) usage.io = { stat: ioStat(dir), limits: ioMax(dir) };
       kill();
-      for (let i = 0; i < 50; i += 1) {
-        if (/populated 0/.test(tryRead(join(dir, 'cgroup.events')) ?? 'populated 0')) break;
-        spawnSync('/bin/sleep', ['0.02']);
-      }
-      removeCgroup(dir);
+      const gone = await teardownRunCgroup(dir, kill, teardownMs);
+      usage.removed = gone.removed;
+      if (!gone.removed) usage.leak = gone.reason;
       return usage;
     },
   };

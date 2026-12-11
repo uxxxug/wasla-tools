@@ -8,7 +8,7 @@ execute tools and does not announce success without evidence.
 ```bash
 npm ci
 npm run typecheck
-npm test          # 226 tests
+npm test          # 231 tests
 npm run check:docs
 ```
 
@@ -69,7 +69,7 @@ sandbox.
 
 ## Status
 
-Prototype (226 tests, typecheck + build clean). Not deployed, no real scan
+Prototype (231 tests, typecheck + build clean). Not deployed, no real scan
 performed. The bubblewrap runner enforces namespaces, a custom seccomp profile,
 per-run cgroup v2 limits and an egress allowlist proxy, all exercised in CI on
 ubuntu-24.04 (Node 22, plus a separate Node 26.15.0 job) and a production-mode smoke of the built runner. No VM runner

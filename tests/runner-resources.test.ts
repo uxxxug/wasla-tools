@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { IsolationProfile, ToolRecord } from '../src/contracts.js';
 import { blockDevicesFor, DEFAULT_IO_LIMITS, probeCgroupParent, splitDev } from '../src/runner/cgroup.js';
 import { sha256File } from '../src/runner/local.js';
-import { MAX_BASELINE_MB, measureBaselines, measureDataBaselineMb, MIB } from '../src/runner/rlimit.js';
+import { BASELINE_STEP_MB, MAX_BASELINE_MB, measureBaselines, measureDataBaselineMb, MIB, startsUnder } from '../src/runner/rlimit.js';
 import { createSandboxRunner, sandboxAvailable, type SandboxRunnerOptions } from '../src/runner/sandbox.js';
 import { manifest } from './fixtures.js';
 
@@ -89,8 +89,14 @@ describe('block device resolution for io.max', () => {
 });
 
 describe.runIf(works)('RLIMIT_DATA in the degraded (no cgroup) memory mode', () => {
+  // Runner startup cost, paid once per process (the entry point awaits it
+  // before listening); measured here so no single test is charged with it.
+  beforeAll(async () => {
+    await measureBaselines([process.execPath], tools);
+  }, 60_000);
+
   it('measures the interpreter reservation and gives the tool memoryMb on top of it', async () => {
-    const baseline = measureBaselines([process.execPath], tools).get(process.execPath)!;
+    const baseline = (await measureBaselines([process.execPath], tools)).get(process.execPath)!;
     expect(baseline).toBeGreaterThan(0);
     expect(baseline).toBeLessThan(MAX_BASELINE_MB);
     // a 128 MiB buffer fits a 256 MiB profile even when the runtime reserves
@@ -106,8 +112,41 @@ describe.runIf(works)('RLIMIT_DATA in the degraded (no cgroup) memory mode', () 
     expect(r.ok).toBe(false);
   });
 
-  it('refuses to construct a runner whose interpreter cannot start under the ceiling', () => {
-    expect(() => measureDataBaselineMb('/usr/bin/false', tools)).toThrow(/does not start/);
+  it('refuses an interpreter that cannot start under the ceiling: measurement, readiness and runs fail closed', async () => {
+    await expect(measureDataBaselineMb('/usr/bin/false', tools)).rejects.toThrow(/does not start/);
+    const dir = mkdtempSync(join(tmpdir(), 'wasla-res-'));
+    const file = join(dir, 'tool.js');
+    writeFileSync(file, '1');
+    const runner = createSandboxRunner({ commands: { 'acme/echo': { interpreter: '/usr/bin/false', artifactPath: file } } });
+    await expect(runner.ready).rejects.toThrow(/does not start/);
+    const r = await runner.execute({
+      runId: 'run-res',
+      tool: tool(sha256File(file)),
+      isolation: baseProfile,
+      capability: 'text.extract',
+      input: null,
+      timeoutMs: 5_000,
+      signal: new AbortController().signal,
+    });
+    expect(r.ok).toBe(false);
+    expect(r.detail).toMatch(/RLIMIT_DATA baseline measurement failed.*not executed/);
+  });
+
+  it('returns the minimal limit: the interpreter starts at the baseline and not one step below', async () => {
+    const mb = (await measureBaselines([process.execPath], tools)).get(process.execPath)!;
+    expect(mb % BASELINE_STEP_MB).toBe(0);
+    expect(await startsUnder(process.execPath, mb, tools)).toBe(true);
+    expect(await startsUnder(process.execPath, mb - BASELINE_STEP_MB, tools)).toBe(false);
+  });
+
+  it('does not block the event loop while measuring', async () => {
+    let ticks = 0;
+    const timer = setInterval(() => (ticks += 1), 10);
+    const started = Date.now();
+    await measureDataBaselineMb(process.execPath, tools);
+    clearInterval(timer);
+    // A synchronous search would let no timer fire at all.
+    expect(ticks).toBeGreaterThan((Date.now() - started) / 10 / 4);
   });
 });
 
