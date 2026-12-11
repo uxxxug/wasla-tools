@@ -13,7 +13,12 @@
  *  - each client is rate-limited per minute;
  *  - machine evidence (scan/install/healthcheck/execution) cannot be posted
  *    over HTTP at all: it is produced by the ingestion pipeline, so a caller
- *    cannot hand itself a `verified` install record.
+ *    cannot hand itself a `verified` install record;
+ *  - starting a run also needs the caller's own Core session
+ *    (`x-wasla-core-session`), verified by Core (`identity.ts`) whenever a
+ *    Core verifier is configured — mandatory in production. The principal and
+ *    the request's `x-correlation-id` are bound into the run record and every
+ *    execution evidence record.
  */
 
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -27,6 +32,20 @@ import { planInstall, supportedKinds } from './adapters/index.js';
 import { manifestProblems } from './validate.js';
 import { SnapshotStore, type PlaneSnapshot } from './store.js';
 import { runnerClient } from './runner/client.js';
+import { correlationIdOf } from './runner/http.js';
+import {
+  IdentityUnavailable,
+  authorizationGap,
+  coreIdentityVerifier,
+  initiatorOf,
+  sessionCredentialOf,
+  type CoreIdentityVerifier,
+  type CoreRole,
+  type RunAuthorization,
+} from './identity.js';
+
+/** Header carrying the caller's own Core session credential (`Bearer <token>` or bare). */
+export const CORE_SESSION_HEADER = 'x-wasla-core-session';
 
 export interface ServerOptions {
   /** e.g. `http://127.0.0.1:9100` — a runner that accepts one tool invocation. */
@@ -66,6 +85,14 @@ export interface ServerOptions {
    * tier). Defaults to `NODE_ENV === 'production'`.
    */
   production?: boolean;
+  /**
+   * Verifies the caller's Core session (`identity.ts`). Mandatory in
+   * production: the plane refuses to start without it rather than record runs
+   * with no accountable principal.
+   */
+  coreIdentity?: CoreIdentityVerifier;
+  /** Core permission / roles a principal needs to start a run. */
+  runAuthorization?: RunAuthorization;
 }
 
 class HttpError extends Error {
@@ -163,6 +190,10 @@ export function createToolPlane(options: ServerOptions) {
   };
 
   const production = options.production ?? process.env.NODE_ENV === 'production';
+  if (production && !options.coreIdentity) {
+    throw new Error('production requires a Core identity verifier (CORE_URL): runs must be bound to a Core principal');
+  }
+  const runAuthorization = options.runAuthorization ?? {};
   const orchestrator = new Orchestrator({
     registry,
     ledger,
@@ -308,8 +339,32 @@ export function createToolPlane(options: ServerOptions) {
 
       const runStart = /^\/v1\/plans\/([^/]+)\/runs$/.exec(path);
       if (req.method === 'POST' && runStart) {
+        const rawCorrelation = req.headers['x-correlation-id'];
+        const correlationId = rawCorrelation === undefined ? randomUUID() : correlationIdOf(rawCorrelation);
+        if (!correlationId) {
+          throw new HttpError('x-correlation-id must match ^[A-Za-z0-9._:-]{1,128}$ and be sent once', 400, 'INVALID_CORRELATION_ID');
+        }
+        res.setHeader('x-correlation-id', correlationId);
+        let initiator;
+        if (options.coreIdentity) {
+          const credential = sessionCredentialOf(req.headers[CORE_SESSION_HEADER]);
+          if (!credential) {
+            throw new HttpError(`starting a run needs the caller's Core session in ${CORE_SESSION_HEADER}`, 401, 'CORE_SESSION_REQUIRED');
+          }
+          let principal;
+          try {
+            principal = await options.coreIdentity(credential, { correlationId });
+          } catch (error) {
+            if (error instanceof IdentityUnavailable) throw new HttpError(error.message, 503, error.code, { 'retry-after': '5' });
+            throw error;
+          }
+          if (!principal) throw new HttpError('Core did not accept the session', 401, 'CORE_SESSION_REJECTED');
+          const gap = authorizationGap(principal, runAuthorization);
+          if (gap) throw new HttpError(gap, 403, 'CORE_PERMISSION_MISSING');
+          initiator = initiatorOf(principal, nowIso());
+        }
         const plan = orchestrator.getPlan(decodeURIComponent(runStart[1]!));
-        const run = await orchestrator.run(plan);
+        const run = await orchestrator.run(plan, { correlationId, ...(initiator ? { initiator } : {}) });
         return json(res, run.status === 'verified' ? 200 : 409, { run });
       }
 
@@ -347,7 +402,25 @@ if (isMain) {
     process.stderr.write('TOOL_PLANE_TOKEN is required\n');
     process.exit(1);
   }
+  const production = process.env.NODE_ENV === 'production';
+  const coreUrl = process.env.CORE_URL;
+  if (coreUrl && production && !coreUrl.startsWith('https://')) {
+    process.stderr.write('CORE_URL must be https in production\n');
+    process.exit(1);
+  }
+  const timeout = process.env.CORE_TIMEOUT_MS === undefined ? undefined : Number(process.env.CORE_TIMEOUT_MS);
+  if (timeout !== undefined && (!Number.isFinite(timeout) || timeout < 100 || timeout > 30000)) {
+    process.stderr.write('CORE_TIMEOUT_MS must be between 100 and 30000\n');
+    process.exit(1);
+  }
+  const roles = process.env.TOOL_RUN_ROLES?.split(',').map((entry) => entry.trim()).filter(Boolean) as CoreRole[] | undefined;
   const { server } = createToolPlane({
+    production,
+    ...(coreUrl ? { coreIdentity: coreIdentityVerifier({ baseUrl: coreUrl, ...(timeout !== undefined ? { timeoutMs: timeout } : {}) }) } : {}),
+    runAuthorization: {
+      ...(process.env.TOOL_RUN_PERMISSION ? { requiredPermission: process.env.TOOL_RUN_PERMISSION } : {}),
+      ...(roles && roles.length > 0 ? { allowedRoles: roles } : {}),
+    },
     adminToken: process.env.TOOL_PLANE_TOKEN,
     runnerUrl: process.env.RUNNER_URL,
     runnerToken: process.env.RUNNER_TOKEN,

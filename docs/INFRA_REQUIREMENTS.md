@@ -91,4 +91,5 @@ tools there.
 | --- | --- |
 | `NODE_ENV=production` on the control plane | runs are verified only if the runner's attested enforcement meets the tool's tier |
 | `RUNNER_URL`, `RUNNER_TOKEN` | the control plane never executes tools itself |
+| `CORE_URL` (https) reachable from the control plane | every run is bound to a Core principal via `GET /v1/sessions/current`; production refuses to start without it |
 | Network path control plane → runner only | the runner port must not be reachable from tools or the internet |

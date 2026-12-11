@@ -8,7 +8,7 @@ execute tools and does not announce success without evidence.
 ```bash
 npm ci
 npm run typecheck
-npm test          # 181 tests
+npm test          # 212 tests
 npm run check:docs
 ```
 
@@ -68,12 +68,34 @@ sandbox.
 
 ## Status
 
-Prototype (181 tests, typecheck + build clean). Not deployed, no real scan
+Prototype (212 tests, typecheck + build clean). Not deployed, no real scan
 performed. The bubblewrap runner enforces namespaces, a custom seccomp profile,
 per-run cgroup v2 limits and an egress allowlist proxy, all exercised in CI on
 ubuntu-24.04 plus a production-mode smoke of the built runner. No VM runner
 exists, so `critical` tools are refused (`docs/INFRA_REQUIREMENTS.md`). See
 `docs/TOOL_PLANE.md` §8 for the untested list.
+
+## Core identity
+
+Starting a run (`POST /v1/plans/:id/runs`) needs the caller's own Core session
+in `x-wasla-core-session`, next to the plane's bearer token. `src/identity.ts`
+verifies it against Core's existing `GET /v1/sessions/current` (core-v1
+`AuthenticatedPrincipal`). It fails closed: a missing or refused session gets
+401, and Core being unreachable, slow or off-contract gets 503. Nothing is
+cached. The principal's ids (never the credential) and the request's
+`x-correlation-id` are written to `RunRecord.initiator` / `correlationId` and
+to every `execution` evidence record. The correlation id is also forwarded to
+Core and to the runner.
+
+| Variable | Meaning |
+| --- | --- |
+| `CORE_URL` | Core origin. Mandatory with `NODE_ENV=production` (https), otherwise the plane refuses to start |
+| `CORE_TIMEOUT_MS` | Verification timeout, 100–30000 (default 3000) |
+| `TOOL_RUN_PERMISSION` | Core permission required to start a run (Core publishes none for tools yet) |
+| `TOOL_RUN_ROLES` | Comma-separated Core roles, at least one required |
+
+`schemas/PIN.json` records the `AuthenticatedPrincipal` shape at the pinned Core
+commit, and `tests/contract-parity.test.ts` holds the validator to it.
 
 ## Supply chain
 
