@@ -11,15 +11,26 @@
  * | `RUNNER_PORT` / `RUNNER_HOST` | listen address; default `127.0.0.1:9100` |
  * | `RUNNER_SECRET_<NAME>` | secret value injected only into tools whose profile names `<NAME>` |
  * | `RUNNER_ALLOW_UNISOLATED=1` | development only: fall back to the unsandboxed local runner; refused when `NODE_ENV=production` |
+ * | `NODE_ENV=production` or `RUNNER_PRODUCTION=1` | production posture (below) |
+ * | `RUNNER_CGROUP_PARENT` | delegated cgroup v2 directory for per-run cgroups; required in production |
+ * | `RUNNER_EGRESS` | `1` enables the egress allowlist proxy, `0` disables it; on by default in production |
+ * | `RUNNER_VM_URL` / `RUNNER_VM_TOKEN` | VM runner host for `critical` tools; without it critical tools are refused |
  *
  * It refuses to start when the sandbox is unavailable (fail closed), so a
- * production runner can never silently degrade to host execution.
+ * production runner can never silently degrade to host execution. In
+ * production it also refuses to start without a usable cgroup v2 delegation
+ * and a seccomp profile for the host architecture, and every run passes the
+ * tier router (`tiered.ts`), which refuses `critical` tools unless a VM
+ * runner is configured and discards results whose attested enforcement is
+ * below the tool's tier.
  */
 
 import { readFileSync } from 'node:fs';
 import { createRunnerServer } from './http.js';
+import { runnerClient } from './client.js';
 import { createLocalRunner, type RunnerCommand } from './local.js';
 import { createSandboxRunner, sandboxAvailable } from './sandbox.js';
+import { createTieredExecutor } from './tiered.js';
 
 export function runnerFromEnv(env: NodeJS.ProcessEnv = process.env) {
   const token = env.RUNNER_TOKEN ?? '';
@@ -30,19 +41,31 @@ export function runnerFromEnv(env: NodeJS.ProcessEnv = process.env) {
   for (const [key, value] of Object.entries(env)) {
     if (key.startsWith('RUNNER_SECRET_') && value !== undefined) secrets[key.slice('RUNNER_SECRET_'.length)] = value;
   }
+  const production = env.NODE_ENV === 'production' || env.RUNNER_PRODUCTION === '1';
+  if (production && env.RUNNER_ALLOW_UNISOLATED === '1') {
+    throw new Error('RUNNER_ALLOW_UNISOLATED is refused in production');
+  }
+  const vm = env.RUNNER_VM_URL ? runnerClient({ url: env.RUNNER_VM_URL, token: env.RUNNER_VM_TOKEN }) : undefined;
   let mode: 'sandbox' | 'unisolated';
   let executor;
   if (sandboxAvailable()) {
-    executor = createSandboxRunner({ commands, secrets });
+    const sandbox = createSandboxRunner({
+      commands,
+      secrets,
+      production,
+      cgroupParent: env.RUNNER_CGROUP_PARENT,
+      egress: { enabled: env.RUNNER_EGRESS === '1' || (production && env.RUNNER_EGRESS !== '0') },
+    });
+    executor = createTieredExecutor({ sandbox, vm, production });
     mode = 'sandbox';
-  } else if (env.RUNNER_ALLOW_UNISOLATED === '1' && env.NODE_ENV !== 'production') {
+  } else if (env.RUNNER_ALLOW_UNISOLATED === '1' && !production) {
     executor = createLocalRunner({ commands });
     mode = 'unisolated';
   } else {
     throw new Error('sandbox (bwrap/prlimit/taskset) unavailable; refusing to start an unisolated runner');
   }
   const { server } = createRunnerServer({ token, executor });
-  return { server, mode };
+  return { server, mode, production, vm: Boolean(vm) };
 }
 
 const isMain = process.argv[1]?.endsWith('runner/main.js') || process.argv[1]?.endsWith('runner/main.ts');

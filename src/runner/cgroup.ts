@@ -1,0 +1,186 @@
+/**
+ * cgroup v2 resource limits and accounting for sandboxed runs.
+ *
+ * rlimits bound one process at a time and cannot see a process tree's total
+ * memory or CPU. A cgroup can: each run gets its own leaf cgroup under a
+ * parent the runner owns (systemd `Delegate=yes`, or the CI setup in
+ * `.github/workflows/ci.yml`), with `memory.max`, `memory.swap.max=0`,
+ * `pids.max` and `cpu.max` written BEFORE the tool starts. The launch wrapper
+ * moves itself into the leaf and only then `exec`s the sandbox, so no process
+ * of the run ever exists outside it. On timeout or cancellation the whole
+ * cgroup is killed with `cgroup.kill`, which also reaches processes that left
+ * the process group.
+ *
+ * Detection is fail closed: `probeCgroupParent` proves, with a real process
+ * move, that the parent is a v2 cgroup with memory+pids+cpu delegated to this
+ * user. Anything less is reported as unavailable with the reason, and tiers
+ * that require cgroups are refused rather than run with rlimits only.
+ */
+
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+
+export const CGROUP_ROOT = '/sys/fs/cgroup';
+export const REQUIRED_CONTROLLERS = ['memory', 'pids', 'cpu'] as const;
+
+export type CgroupProbe = { ok: true; parent: string } | { ok: false; reason: string };
+
+function read(path: string): string {
+  return readFileSync(path, 'utf8');
+}
+
+export function probeCgroupParent(parent: string | undefined): CgroupProbe {
+  if (!parent) return { ok: false, reason: 'no cgroup parent configured (RUNNER_CGROUP_PARENT)' };
+  if (!isAbsolute(parent) || !(parent === CGROUP_ROOT || parent.startsWith(`${CGROUP_ROOT}/`)) || parent.includes('..')) {
+    return { ok: false, reason: `cgroup parent ${parent} is not under ${CGROUP_ROOT}` };
+  }
+  if (!existsSync(join(CGROUP_ROOT, 'cgroup.controllers'))) {
+    return { ok: false, reason: 'cgroup v2 unified hierarchy is not mounted at /sys/fs/cgroup' };
+  }
+  if (!existsSync(join(parent, 'cgroup.controllers'))) return { ok: false, reason: `${parent} is not a cgroup v2 directory` };
+  try {
+    const available = read(join(parent, 'cgroup.controllers')).trim().split(/\s+/);
+    const missing = REQUIRED_CONTROLLERS.filter((c) => !available.includes(c));
+    if (missing.length) return { ok: false, reason: `controllers not delegated to ${parent}: ${missing.join(', ')}` };
+    let enabled = read(join(parent, 'cgroup.subtree_control')).trim().split(/\s+/);
+    const toEnable = REQUIRED_CONTROLLERS.filter((c) => !enabled.includes(c));
+    if (toEnable.length) {
+      writeFileSync(join(parent, 'cgroup.subtree_control'), toEnable.map((c) => `+${c}`).join(' '));
+      enabled = read(join(parent, 'cgroup.subtree_control')).trim().split(/\s+/);
+    }
+    const off = REQUIRED_CONTROLLERS.filter((c) => !enabled.includes(c));
+    if (off.length) return { ok: false, reason: `cannot enable ${off.join(', ')} in ${parent}/cgroup.subtree_control` };
+  } catch (error) {
+    return { ok: false, reason: `cannot configure ${parent}: ${(error as NodeJS.ErrnoException).code ?? (error as Error).message}` };
+  }
+  // Prove a process can be moved in (delegation also needs write access to
+  // the common ancestor's cgroup.procs, which no file mode check reveals).
+  const probe = join(parent, `probe-${randomUUID()}`);
+  try {
+    mkdirSync(probe);
+    const moved = spawnSync('/bin/sh', ['-c', 'echo $$ > "$1" && cat /proc/self/cgroup', 'wasla-cg-probe', join(probe, 'cgroup.procs')], {
+      encoding: 'utf8',
+      env: { PATH: '/usr/bin:/bin' },
+    });
+    if (moved.status !== 0) return { ok: false, reason: `cannot move a process into ${parent}: ${moved.stderr.trim() || `exit ${moved.status}`}` };
+    if (!moved.stdout.includes(probe.slice(CGROUP_ROOT.length))) return { ok: false, reason: 'process move did not take effect' };
+    return { ok: true, parent };
+  } catch (error) {
+    return { ok: false, reason: `cannot create a child cgroup in ${parent}: ${(error as NodeJS.ErrnoException).code ?? (error as Error).message}` };
+  } finally {
+    removeCgroup(probe);
+  }
+}
+
+function removeCgroup(dir: string): void {
+  for (let i = 0; i < 50; i += 1) {
+    try {
+      if (!existsSync(dir)) return;
+      rmdirSync(dir);
+      return;
+    } catch {
+      // EBUSY while the last process is being reaped
+      spawnSync('/bin/sleep', ['0.02']);
+    }
+  }
+}
+
+export interface CgroupLimits {
+  memoryMb: number;
+  pids: number;
+  cpus: number;
+}
+
+export interface CgroupUsage {
+  memoryPeakBytes: number | null;
+  oomKills: number;
+  pidsPeak: number | null;
+  cpuUsageUsec: number | null;
+  limits: { memoryMaxBytes: number; pidsMax: number; cpuMax: string };
+}
+
+export interface RunCgroup {
+  dir: string;
+  procsFile: string;
+  kill(): void;
+  /** Reads accounting, kills anything left, removes the cgroup. */
+  finish(): CgroupUsage;
+}
+
+function num(text: string | undefined): number | null {
+  if (text === undefined) return null;
+  const n = Number(text.trim());
+  return Number.isFinite(n) ? n : null;
+}
+
+function keyed(path: string): Record<string, string> {
+  try {
+    return Object.fromEntries(
+      read(path)
+        .trim()
+        .split('\n')
+        .map((line) => line.split(/\s+/) as [string, string]),
+    );
+  } catch {
+    return {};
+  }
+}
+
+function tryRead(path: string): string | undefined {
+  try {
+    return read(path);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Creates a leaf cgroup for one run with limits written before anything joins it. Throws on any failure. */
+export function createRunCgroup(parent: string, runId: string, limits: CgroupLimits): RunCgroup {
+  const safe = runId.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 64);
+  const dir = join(parent, `run-${safe}-${randomUUID().slice(0, 8)}`);
+  mkdirSync(dir);
+  const memoryMaxBytes = limits.memoryMb * 1024 * 1024;
+  const cpuMax = `${limits.cpus * 100000} 100000`;
+  try {
+    writeFileSync(join(dir, 'memory.max'), String(memoryMaxBytes));
+    writeFileSync(join(dir, 'memory.swap.max'), '0');
+    writeFileSync(join(dir, 'pids.max'), String(limits.pids));
+    writeFileSync(join(dir, 'cpu.max'), cpuMax);
+    // Read back: a limit that did not stick is not a limit.
+    if (num(read(join(dir, 'memory.max'))) !== memoryMaxBytes) throw new Error('memory.max did not apply');
+    if (num(read(join(dir, 'pids.max'))) !== limits.pids) throw new Error('pids.max did not apply');
+  } catch (error) {
+    removeCgroup(dir);
+    throw error;
+  }
+  const kill = (): void => {
+    try {
+      writeFileSync(join(dir, 'cgroup.kill'), '1');
+    } catch {
+      /* already gone */
+    }
+  };
+  return {
+    dir,
+    procsFile: join(dir, 'cgroup.procs'),
+    kill,
+    finish(): CgroupUsage {
+      const usage: CgroupUsage = {
+        memoryPeakBytes: num(tryRead(join(dir, 'memory.peak'))),
+        oomKills: num(keyed(join(dir, 'memory.events')).oom_kill) ?? 0,
+        pidsPeak: num(tryRead(join(dir, 'pids.peak'))),
+        cpuUsageUsec: num(keyed(join(dir, 'cpu.stat')).usage_usec),
+        limits: { memoryMaxBytes, pidsMax: limits.pids, cpuMax },
+      };
+      kill();
+      for (let i = 0; i < 50; i += 1) {
+        if (/populated 0/.test(tryRead(join(dir, 'cgroup.events')) ?? 'populated 0')) break;
+        spawnSync('/bin/sleep', ['0.02']);
+      }
+      removeCgroup(dir);
+      return usage;
+    },
+  };
+}

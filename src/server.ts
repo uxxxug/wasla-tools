@@ -26,6 +26,7 @@ import { isolationProfile } from './policy.js';
 import { planInstall, supportedKinds } from './adapters/index.js';
 import { manifestProblems } from './validate.js';
 import { SnapshotStore, type PlaneSnapshot } from './store.js';
+import { runnerClient } from './runner/client.js';
 
 export interface ServerOptions {
   /** e.g. `http://127.0.0.1:9100` — a runner that accepts one tool invocation. */
@@ -59,6 +60,12 @@ export interface ServerOptions {
   maxBodyBytes?: number;
   requestsPerMinute?: number;
   now?: () => Date;
+  /**
+   * Production posture: a run is verified only when the runner attests
+   * enforcement that meets the tool's risk tier (cgroups mandatory for every
+   * tier). Defaults to `NODE_ENV === 'production'`.
+   */
+  production?: boolean;
 }
 
 class HttpError extends Error {
@@ -110,49 +117,11 @@ async function readBody(req: IncomingMessage, limit: number): Promise<unknown> {
 
 /** Executor that forwards to an isolated runner and requires a digest back. */
 function remoteExecutor(options: ServerOptions): Executor {
-  return {
-    async execute({ runId, tool, isolation, capability, input, timeoutMs, signal }) {
-      const started = Date.now();
-      if (!options.runnerUrl) {
-        return {
-          ok: false,
-          detail: 'no runner configured: the control plane cannot execute a tool by itself',
-          measuredDigest: '',
-          durationMs: 0,
-        };
-      }
-      const response = await fetch(`${options.runnerUrl}/v1/execute`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          ...(options.runnerToken ? { authorization: `Bearer ${options.runnerToken}` } : {}),
-        },
-        body: JSON.stringify({
-          runId,
-          toolId: tool.manifest.id,
-          capability,
-          input,
-          isolation,
-          timeoutMs,
-          expectedDigest: tool.manifest.source.digest,
-        }),
-        signal,
-      });
-      const body = (await response.json().catch(() => ({}))) as {
-        ok?: boolean;
-        output?: unknown;
-        detail?: string;
-        measuredDigest?: string;
-      };
-      return {
-        ok: response.ok && body.ok === true,
-        output: body.output,
-        detail: body.detail ?? `runner answered ${response.status}`,
-        measuredDigest: body.measuredDigest ?? '',
-        durationMs: Date.now() - started,
-      };
-    },
-  };
+  return runnerClient({
+    url: options.runnerUrl ?? '',
+    token: options.runnerToken,
+    unconfigured: 'no runner configured: the control plane cannot execute a tool by itself',
+  });
 }
 
 interface RateWindow {
@@ -193,7 +162,13 @@ export function createToolPlane(options: ServerOptions) {
     store.save(state);
   };
 
-  const orchestrator = new Orchestrator({ registry, ledger, executor: remoteExecutor(options) });
+  const production = options.production ?? process.env.NODE_ENV === 'production';
+  const orchestrator = new Orchestrator({
+    registry,
+    ledger,
+    executor: remoteExecutor(options),
+    ...(production ? { requireEnforcement: { production: true } } : {}),
+  });
 
   const windows = new Map<string, RateWindow>();
   function rateLimited(client: string): boolean {

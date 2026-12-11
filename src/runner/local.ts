@@ -23,6 +23,7 @@ import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
 import type { IsolationProfile } from '../contracts.js';
 import type { Executor } from '../orchestrator.js';
+import { UNISOLATED, type Enforcement } from './tiers.js';
 
 export interface RunnerCommand {
   /**
@@ -102,8 +103,38 @@ export interface LaunchContext {
   env: Record<string, string>;
 }
 
-/** Returns the wrapped argv/env, or `{ refuse }` when the profile cannot be enforced. */
-export type Launcher = (ctx: LaunchContext) => { argv: string[]; env: Record<string, string>; cwd?: string } | { refuse: string };
+export interface Launch {
+  argv: string[];
+  env: Record<string, string>;
+  cwd?: string;
+  /** Payloads written to the child's fds 3, 4, ... and then closed (e.g. a seccomp program). */
+  extraFds?: Buffer[];
+  /** What this launch enforces; reported with the result. */
+  enforcement: Enforcement;
+  /** Kills everything the launch created (e.g. `cgroup.kill`), beyond the process group. */
+  killAll?: () => void;
+  /** Called once after the child exits: releases resources and returns measured facts. */
+  finish?: () => Promise<Record<string, unknown>>;
+  /** Secret values that must never leave the runner in a detail or output. */
+  redact?: string[];
+}
+
+/** Returns the wrapped launch, or `{ refuse }` when the profile cannot be enforced. */
+export type Launcher = (ctx: LaunchContext & { runId: string }) => Promise<Launch | { refuse: string }> | Launch | { refuse: string };
+
+/** Replaces every occurrence of a secret value in strings, recursively. */
+export function redactSecrets<T>(value: T, secrets: string[]): T {
+  const live = secrets.filter((s) => typeof s === 'string' && s.length >= 4);
+  if (live.length === 0) return value;
+  const scrub = (text: string): string => live.reduce((acc, secret) => acc.split(secret).join('[REDACTED]'), text);
+  const walk = (v: unknown): unknown => {
+    if (typeof v === 'string') return scrub(v);
+    if (Array.isArray(v)) return v.map(walk);
+    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [scrub(k), walk(x)]));
+    return v;
+  };
+  return walk(value) as T;
+}
 
 export function sha256File(path: string): string {
   try {
@@ -203,21 +234,37 @@ export function createLocalRunner(options: LocalRunnerOptions): Executor {
         WASLA_CAPABILITY: capability,
       };
 
-      let launch: { argv: string[]; env: Record<string, string>; cwd?: string } = { argv, env, cwd: entry.cwd ?? snapshotDir };
+      let launch: Launch = { argv, env, cwd: entry.cwd ?? snapshotDir, enforcement: UNISOLATED };
       if (options.launcher) {
-        const wrapped = options.launcher({ argv, snapshot, snapshotDir, cwd: entry.cwd, isolation, env });
+        let wrapped: Launch | { refuse: string };
+        try {
+          wrapped = await options.launcher({ runId, argv, snapshot, snapshotDir, cwd: entry.cwd, isolation, env });
+        } catch (error) {
+          wrapped = { refuse: `launcher failed: ${(error as Error).message}` };
+        }
         if ('refuse' in wrapped) {
           rmSync(snapshotDir, { recursive: true, force: true });
           return { ok: false, detail: `isolation not enforceable: ${wrapped.refuse}; not executed`, measuredDigest: before, durationMs: 0 };
         }
         launch = wrapped;
       }
+      const enforcement = launch.enforcement;
+      const redact = launch.redact ?? [];
+      const extra = launch.extraFds ?? [];
 
       const child = spawn(launch.argv[0]!, launch.argv.slice(1), {
         cwd: launch.cwd,
         env: launch.env,
-        stdio: ['pipe', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe', ...extra.map(() => 'pipe' as const)],
         detached: true,
+      });
+      extra.forEach((payload, i) => {
+        const stream = child.stdio[3 + i] as NodeJS.WritableStream | null;
+        if (!stream) return;
+        (stream as unknown as { on(e: string, f: () => void): void }).on('error', () => {
+          /* the sandbox refused or exited; the exit status decides */
+        });
+        stream.end(payload);
       });
 
       let stdout = '';
@@ -229,7 +276,10 @@ export function createLocalRunner(options: LocalRunnerOptions): Executor {
         if (killedFor) return;
         killedFor = reason;
         killGroup(child.pid, 'SIGTERM');
-        setTimeout(() => killGroup(child.pid, 'SIGKILL'), graceMs).unref();
+        setTimeout(() => {
+          killGroup(child.pid, 'SIGKILL');
+          launch.killAll?.();
+        }, graceMs).unref();
       };
 
       const timer = setTimeout(() => kill('timeout'), Math.max(1, timeoutMs));
@@ -269,42 +319,50 @@ export function createLocalRunner(options: LocalRunnerOptions): Executor {
       stdout = Buffer.concat(outChunks).toString('utf8');
       // Ensure nothing survives a normal exit either.
       killGroup(child.pid, 'SIGKILL');
+      launch.killAll?.();
+      let facts: Record<string, unknown> = {};
+      try {
+        facts = (await launch.finish?.()) ?? {};
+      } catch (error) {
+        facts = { finishError: (error as Error).message };
+      }
 
       const durationMs = Date.now() - started;
       const measuredDigest = sha256File(snapshot);
       rmSync(snapshotDir, { recursive: true, force: true });
+      const done = (r: { ok: boolean; output?: unknown; detail: string }) =>
+        ({ ...redactSecrets(r, redact), measuredDigest, durationMs, enforcement, facts });
+      const oom = (facts.cgroup as { oomKills?: number } | undefined)?.oomKills ?? 0;
 
       if (killedFor === 'timeout') {
-        return { ok: false, detail: `killed after ${timeoutMs}ms`, measuredDigest, durationMs };
+        return done({ ok: false, detail: `killed after ${timeoutMs}ms` });
       }
       if (killedFor === 'cancelled') {
-        return { ok: false, detail: 'cancelled', measuredDigest, durationMs };
+        return done({ ok: false, detail: 'cancelled' });
       }
       if (measuredDigest !== expectedDigest) {
-        return { ok: false, detail: `artifact changed during the run (${measuredDigest || 'unreadable'})`, measuredDigest, durationMs };
+        return done({ ok: false, detail: `artifact changed during the run (${measuredDigest || 'unreadable'})` });
       }
       if (killedFor === 'output-limit') {
-        return { ok: false, detail: `stdout exceeded ${maxOutputBytes} bytes`, measuredDigest, durationMs };
+        return done({ ok: false, detail: `stdout exceeded ${maxOutputBytes} bytes` });
       }
       if (exit.code !== 0) {
-        return {
+        return done({
           ok: false,
-          detail: `exit ${exit.code ?? exit.signal}: ${stderr.trim().slice(0, 300) || 'no stderr'}`,
-          measuredDigest,
-          durationMs,
-        };
+          detail: `exit ${exit.code ?? exit.signal}${oom > 0 ? ` (cgroup memory limit: ${oom} oom kill)` : ''}: ${stderr.trim().slice(0, 300) || 'no stderr'}`,
+        });
       }
       if (!settled) {
-        return { ok: false, detail: 'runner did not settle', measuredDigest, durationMs };
+        return done({ ok: false, detail: 'runner did not settle' });
       }
 
       let output: unknown;
       try {
         output = stdout.trim() ? JSON.parse(stdout) : null;
       } catch {
-        return { ok: false, detail: 'stdout is not JSON', measuredDigest, durationMs };
+        return done({ ok: false, detail: 'stdout is not JSON' });
       }
-      return { ok: true, output, detail: 'completed', measuredDigest, durationMs };
+      return done({ ok: true, output, detail: 'completed' });
     },
   };
 }

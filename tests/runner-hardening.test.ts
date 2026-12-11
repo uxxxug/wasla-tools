@@ -1,0 +1,342 @@
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { IsolationProfile, ToolRecord } from '../src/contracts.js';
+import { probeCgroupParent } from '../src/runner/cgroup.js';
+import { isNonPublicAddress, parseAllowlist } from '../src/runner/egress.js';
+import { sha256File } from '../src/runner/local.js';
+import { createSandboxRunner, sandboxAvailable, type SandboxRunnerOptions } from '../src/runner/sandbox.js';
+import {
+  AUDIT_ARCH_X86_64,
+  CLONE_NS_FLAGS,
+  DENIED_X86_64,
+  ENOSYS,
+  EPERM,
+  evaluate,
+  SECCOMP_RET_ALLOW,
+  SECCOMP_RET_ERRNO,
+  SECCOMP_RET_KILL_PROCESS,
+  seccompProfile,
+} from '../src/runner/seccomp.js';
+import { enforcementGaps, requirementFor, TIER_REQUIREMENTS, UNISOLATED, type Enforcement } from '../src/runner/tiers.js';
+import { manifest } from './fixtures.js';
+
+const profile = seccompProfile('x64')!;
+
+describe('seccomp profile (compiled cBPF, evaluated)', () => {
+  const run = (nr: number, args: number[] = [], arch = AUDIT_ARCH_X86_64) => evaluate(profile.program, { nr, arch, args });
+
+  it('allows ordinary syscalls', () => {
+    for (const nr of [0 /* read */, 1 /* write */, 9 /* mmap */, 59 /* execve */, 231 /* exit_group */, 41 /* socket */]) {
+      expect(run(nr)).toBe(SECCOMP_RET_ALLOW);
+    }
+  });
+
+  it('denies every listed escape syscall with EPERM', () => {
+    for (const [name, nr] of Object.entries(DENIED_X86_64)) {
+      expect(run(nr), name).toBe(SECCOMP_RET_ERRNO | EPERM);
+    }
+    expect(Object.keys(DENIED_X86_64)).toEqual(expect.arrayContaining(['ptrace', 'mount', 'unshare', 'setns', 'bpf', 'keyctl', 'io_uring_setup', 'userfaultfd', 'init_module']));
+  });
+
+  it('denies clone with any namespace flag but allows thread/fork clones', () => {
+    const CLONE_THREAD_FLAGS = 0x3d0f00; // VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|SETTLS|PARENT_SETTID|CHILD_CLEARTID
+    expect(run(56, [CLONE_THREAD_FLAGS])).toBe(SECCOMP_RET_ALLOW);
+    expect(run(56, [17 /* SIGCHLD: fork */])).toBe(SECCOMP_RET_ALLOW);
+    for (const flag of [0x00020000, 0x02000000, 0x04000000, 0x08000000, 0x10000000, 0x20000000, 0x40000000]) {
+      expect(CLONE_NS_FLAGS & flag).toBe(flag);
+      expect(run(56, [17 | flag])).toBe(SECCOMP_RET_ERRNO | EPERM);
+    }
+  });
+
+  it('answers clone3 with ENOSYS so libc falls back to the checked clone', () => {
+    expect(run(435)).toBe(SECCOMP_RET_ERRNO | ENOSYS);
+  });
+
+  it('kills a foreign ABI and the x32 ABI instead of guessing', () => {
+    expect(run(0, [], 0x40000003 /* i386 */)).toBe(SECCOMP_RET_KILL_PROCESS);
+    expect(run(0x40000000 + 101)).toBe(SECCOMP_RET_KILL_PROCESS);
+  });
+
+  it('is reproducible and has no profile for unknown architectures', () => {
+    expect(seccompProfile('x64')!.digest).toBe(profile.digest);
+    expect(profile.digest).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(seccompProfile('riscv64')).toBeNull();
+  });
+});
+
+describe('risk tier requirements', () => {
+  const p = (risk: IsolationProfile['risk'], network: IsolationProfile['network'] = 'none') =>
+    ({ risk, network, networkAllowlist: [], memoryMb: 1, cpus: 1, pids: 1, filesystem: 'read-only', secrets: [], requiresHumanApproval: false, internalOnly: false, reasons: [] }) as IsolationProfile;
+  const sandboxed: Enforcement = { runner: 'bubblewrap', level: 'namespace-sandbox', seccomp: profile.digest, cgroup: true, network: 'none' };
+
+  it('defines a boundary for every tier and a VM for critical', () => {
+    expect(Object.keys(TIER_REQUIREMENTS).sort()).toEqual(['critical', 'high', 'low', 'medium']);
+    expect(TIER_REQUIREMENTS.critical.level).toBe('vm');
+    for (const tier of ['low', 'medium', 'high', 'critical'] as const) {
+      expect(TIER_REQUIREMENTS[tier].seccomp).toBe(true);
+      expect(TIER_REQUIREMENTS[tier].hostNetwork).toBe(false);
+    }
+    expect(requirementFor('low').cgroup).toBe(false);
+    expect(requirementFor('low', { production: true }).cgroup).toBe(true);
+    expect(requirementFor('medium').cgroup).toBe(true);
+  });
+
+  it('accepts a sandbox that meets the tier and names every gap otherwise', () => {
+    expect(enforcementGaps(p('high'), sandboxed)).toEqual([]);
+    expect(enforcementGaps(p('critical'), sandboxed).join()).toMatch(/requires a vm boundary/);
+    expect(enforcementGaps(p('low'), UNISOLATED).join()).toMatch(/namespace-sandbox boundary.*seccomp.*no network/);
+    expect(enforcementGaps(p('medium'), { ...sandboxed, cgroup: false }).join()).toMatch(/cgroup/);
+    expect(enforcementGaps(p('low'), { ...sandboxed, cgroup: false })).toEqual([]);
+    expect(enforcementGaps(p('low'), { ...sandboxed, cgroup: false }, { production: true }).join()).toMatch(/cgroup/);
+    expect(enforcementGaps(p('low', 'egress-allowlist'), { ...sandboxed, network: 'host' }).join()).toMatch(/allowlist/);
+    expect(enforcementGaps(p('low'), undefined).join()).toMatch(/attested no enforcement/);
+  });
+});
+
+describe('egress allowlist parsing and address rules', () => {
+  it('parses exact hosts and refuses wildcards, IP literals and non-https schemes', () => {
+    expect(parseAllowlist(['api.example.com', 'Files.Example.com:8443', 'https://x.example.org/path'])).toEqual([
+      { host: 'api.example.com', port: 443 },
+      { host: 'files.example.com', port: 8443 },
+      { host: 'x.example.org', port: 443 },
+    ]);
+    for (const bad of ['*.example.com', '10.0.0.1', 'http://a.example.com', 'a.example.com:0', 'a b', '']) {
+      expect(() => parseAllowlist([bad]), bad).toThrow();
+    }
+  });
+
+  it('classifies loopback, private, link-local, metadata, CGNAT and ULA as non-public', () => {
+    for (const ip of ['127.0.0.1', '10.1.2.3', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '::1', 'fd00::1', 'fe80::1', '::ffff:10.0.0.1', '224.0.0.1', 'not-an-ip']) {
+      expect(isNonPublicAddress(ip), ip).toBe(true);
+    }
+    for (const ip of ['1.1.1.1', '8.8.8.8', '2606:4700:4700::1111']) expect(isNonPublicAddress(ip), ip).toBe(false);
+  });
+});
+
+describe('cgroup probe fails closed', () => {
+  it('names why a parent is unusable', () => {
+    expect(probeCgroupParent(undefined)).toMatchObject({ ok: false, reason: expect.stringMatching(/no cgroup parent/) });
+    expect(probeCgroupParent('/tmp')).toMatchObject({ ok: false, reason: expect.stringMatching(/not under/) });
+    expect(probeCgroupParent('/sys/fs/cgroup/../etc')).toMatchObject({ ok: false });
+    expect(probeCgroupParent('/sys/fs/cgroup/does-not-exist-wasla')).toMatchObject({ ok: false });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Kernel integration: these run against real bubblewrap, seccomp and cgroups.
+
+function sandboxWorks(): boolean {
+  if (!sandboxAvailable()) return false;
+  return spawnSync('/usr/bin/bwrap', ['--unshare-all', '--ro-bind', '/', '/', '--', '/usr/bin/true']).status === 0;
+}
+const works = sandboxWorks();
+if (process.env.WASLA_REQUIRE_SANDBOX === '1' && !works) {
+  throw new Error('WASLA_REQUIRE_SANDBOX=1 but bubblewrap cannot create namespaces on this host');
+}
+const cgroupParent = process.env.WASLA_CGROUP_PARENT;
+const cgroupProbe = probeCgroupParent(cgroupParent);
+// CI sets WASLA_REQUIRE_CGROUP=1 so a missing delegation fails instead of skipping.
+if (process.env.WASLA_REQUIRE_CGROUP === '1' && !cgroupProbe.ok) {
+  throw new Error(`WASLA_REQUIRE_CGROUP=1 but cgroup v2 delegation is unusable: ${cgroupProbe.reason}`);
+}
+
+const baseProfile: IsolationProfile = {
+  risk: 'low',
+  memoryMb: 256,
+  cpus: 1,
+  pids: 64,
+  network: 'none',
+  networkAllowlist: [],
+  filesystem: 'read-only',
+  secrets: [],
+  requiresHumanApproval: false,
+  internalOnly: false,
+  reasons: [],
+};
+
+function tool(digest: string): ToolRecord {
+  const m = manifest({ id: 'acme/echo' });
+  return { manifest: { ...m, source: { ...m.source, digest } }, state: 'available', evidenceIds: [], history: [] } as ToolRecord;
+}
+
+async function run(body: string, prof: Partial<IsolationProfile> = {}, extra: Partial<SandboxRunnerOptions> = {}, timeoutMs = 20_000) {
+  const dir = mkdtempSync(join(tmpdir(), 'wasla-hard-'));
+  const file = join(dir, 'tool.js');
+  writeFileSync(file, body);
+  const runner = createSandboxRunner({ commands: { 'acme/echo': { interpreter: process.execPath, artifactPath: file } }, ...extra });
+  return runner.execute({
+    runId: 'run-hard',
+    tool: tool(sha256File(file)),
+    isolation: { ...baseProfile, ...prof },
+    capability: 'text.extract',
+    input: { text: 'hi' },
+    timeoutMs,
+    signal: new AbortController().signal,
+  });
+}
+
+/** Low tier runs without cgroup outside production; with a delegated parent it gets one. */
+const cg = (): Partial<SandboxRunnerOptions> => (cgroupProbe.ok ? { cgroupParent } : {});
+
+describe.runIf(works)('sandbox runner: seccomp is loaded and enforced', () => {
+  it('runs under seccomp filter mode and attests the profile digest', async () => {
+    const r = await run(`process.stdout.write(JSON.stringify(require('fs').readFileSync('/proc/self/status','utf8').match(/^Seccomp:\\s*(\\d)/m)[1]))`, {}, cg());
+    expect(r).toMatchObject({ ok: true, output: '2' });
+    expect(r.enforcement).toMatchObject({ runner: 'bubblewrap', level: 'namespace-sandbox', seccomp: profile.digest, network: 'none' });
+  });
+
+  it('blocks creating a user namespace inside the sandbox (unshare/clone flags)', async () => {
+    const r = await run(
+      `const r=require('child_process').spawnSync('/usr/bin/unshare',['--user','--map-root-user','/usr/bin/true'],{encoding:'utf8'});process.stdout.write(JSON.stringify({status:r.status,err:r.stderr}))`,
+      {},
+      cg(),
+    );
+    expect(r.ok).toBe(true);
+    const out = r.output as { status: number; err: string };
+    expect(out.status).not.toBe(0);
+    expect(out.err).toMatch(/Operation not permitted/);
+  });
+
+  it('keeps threads working (clone3 falls back to the checked clone)', async () => {
+    const r = await run(
+      `const {Worker}=require('worker_threads');const w=new Worker('require("worker_threads").parentPort.postMessage(21*2)',{eval:true});w.on('message',m=>{process.stdout.write(JSON.stringify(m));process.exit(0)})`,
+      {},
+      cg(),
+    );
+    expect(r).toMatchObject({ ok: true, output: 42 });
+  });
+
+  it('refuses a medium-risk tool when no cgroup is usable, and production without delegation', async () => {
+    const r = await run(`1`, { risk: 'medium' }, { cgroupParent: '/sys/fs/cgroup/does-not-exist-wasla' });
+    expect(r.ok).toBe(false);
+    expect(r.detail).toMatch(/medium-risk tools require cgroup v2 resource limits.*not executed/);
+    expect(() => createSandboxRunner({ commands: {}, production: true, cgroupParent: '/sys/fs/cgroup/does-not-exist-wasla' })).toThrow(/production runner requires delegated cgroup v2/);
+  });
+
+  it('redacts injected secret values from details and output', async () => {
+    const r = await run(`process.stderr.write('leak '+process.env.API_KEY);process.stdout.write(JSON.stringify({k:process.env.API_KEY}));process.exit(3)`, { secrets: ['API_KEY'] }, { ...cg(), secrets: { API_KEY: 'sk-live-123456' } });
+    expect(r.ok).toBe(false);
+    expect(r.detail).toContain('[REDACTED]');
+    expect(JSON.stringify(r)).not.toContain('sk-live-123456');
+  });
+});
+
+describe.runIf(works)('sandbox runner: enforced egress allowlist through the runner proxy', () => {
+  let upstream: Server;
+  let port = 0;
+  beforeAll(async () => {
+    upstream = createServer((s) => s.on('data', (d) => s.end(`pong:${d.toString()}`)));
+    await new Promise<void>((r) => upstream.listen(0, '127.0.0.1', () => r()));
+    port = (upstream.address() as { port: number }).port;
+  });
+  afterAll(() => upstream.close());
+
+  const client = (target: string, directPort?: number) => `
+    const net=require('net');const out={};
+    const tunnel=(t)=>new Promise(res=>{const s=net.connect(3128,'127.0.0.1');let buf='';
+      s.on('connect',()=>s.write('CONNECT '+t+' HTTP/1.1\\r\\nHost: '+t+'\\r\\n\\r\\n'));
+      s.on('data',d=>{buf+=d;if(buf.includes('\\r\\n\\r\\n')&&!s.sent){s.sent=1;if(buf.startsWith('HTTP/1.1 200')){buf='';s.write('ping')}else{s.destroy();res(buf.split('\\r\\n')[0])}}else if(s.sent&&buf.startsWith('pong')){s.destroy();res(buf)}});
+      s.on('error',e=>res('error:'+e.code));});
+    (async()=>{out.allowed=await tunnel(${JSON.stringify(target)});out.denied=await tunnel('evil.example.com:443');
+      out.direct=await new Promise(r=>{const s=net.connect(${directPort ?? 9},'127.0.0.1');s.on('connect',()=>{s.destroy();r('connected')});s.on('error',e=>r(e.code))});
+      out.env=process.env.HTTPS_PROXY;process.stdout.write(JSON.stringify(out))})()`;
+
+  it('lets the tool reach only the allowlisted destination, through the proxy, and logs every decision', async () => {
+    const r = await run(
+      client(`upstream.test:${port}`, port),
+      { network: 'egress-allowlist', networkAllowlist: [`upstream.test:${port}`] },
+      { ...cg(), egress: { enabled: true, allowNonPublic: true, lookup: async () => ['127.0.0.1'] } },
+    );
+    expect(r.ok).toBe(true);
+    const out = r.output as Record<string, string>;
+    expect(out.allowed).toBe('pong:ping');
+    expect(out.denied).toBe('HTTP/1.1 403 Forbidden');
+    // the sandbox's 127.0.0.1 is its own loopback: the host port is unreachable directly
+    expect(out.direct).toBe('ECONNREFUSED');
+    expect(out.env).toBe('http://127.0.0.1:3128');
+    expect(r.enforcement?.network).toBe('egress-proxy');
+    const log = (r.facts?.egress ?? []) as Array<{ host: string; decision: string; bytesUp?: number }>;
+    expect(log.find((e) => e.host === 'upstream.test')).toMatchObject({ decision: 'allowed', bytesUp: 4 });
+    expect(log.find((e) => e.host === 'evil.example.com')).toMatchObject({ decision: 'denied' });
+  });
+
+  it('refuses an allowlisted name that resolves to a non-public address', async () => {
+    const r = await run(
+      client(`upstream.test:${port}`),
+      { network: 'egress-allowlist', networkAllowlist: [`upstream.test:${port}`] },
+      { ...cg(), egress: { enabled: true, lookup: async () => ['127.0.0.1'] } },
+    );
+    expect(r.ok).toBe(true);
+    expect((r.output as Record<string, string>).allowed).toBe('HTTP/1.1 403 Forbidden');
+    expect(JSON.stringify(r.facts?.egress)).toMatch(/non-public address/);
+  });
+
+  it('refuses malformed allowlists before starting anything', async () => {
+    const opts = { ...cg(), egress: { enabled: true } };
+    expect((await run(`1`, { network: 'egress-allowlist', networkAllowlist: [] }, opts)).detail).toMatch(/empty allowlist/);
+    expect((await run(`1`, { network: 'egress-allowlist', networkAllowlist: ['*.example.com'] }, opts)).detail).toMatch(/no wildcard/);
+  });
+});
+
+describe.runIf(works && cgroupProbe.ok)('sandbox runner: cgroup v2 limits and accounting', () => {
+  const opts = (): Partial<SandboxRunnerOptions> => ({ cgroupParent });
+
+  it('runs a medium-risk tool inside its own cgroup and reports accounting', async () => {
+    const r = await run(`process.stdout.write(JSON.stringify(require('fs').readFileSync('/proc/self/cgroup','utf8').trim()))`, { risk: 'medium', memoryMb: 512, pids: 32, cpus: 1 }, opts());
+    expect(r.ok).toBe(true);
+    expect(r.enforcement?.cgroup).toBe(true);
+    const usage = r.facts?.cgroup as { memoryPeakBytes: number; cpuUsageUsec: number; limits: { memoryMaxBytes: number; pidsMax: number; cpuMax: string } };
+    expect(usage.limits).toEqual({ memoryMaxBytes: 512 * 1024 * 1024, pidsMax: 32, cpuMax: '100000 100000' });
+    expect(usage.memoryPeakBytes).toBeGreaterThan(0);
+    expect(usage.cpuUsageUsec).toBeGreaterThan(0);
+  });
+
+  it('kills a tool at memory.max and reports the OOM kill', async () => {
+    const r = await run(`const a=[];for(;;)a.push(Buffer.alloc(1e7,1))`, { risk: 'medium', memoryMb: 128 }, opts());
+    expect(r.ok).toBe(false);
+    expect(r.detail).toMatch(/oom kill/);
+    expect((r.facts?.cgroup as { oomKills: number }).oomKills).toBeGreaterThan(0);
+  });
+
+  it('caps the process tree at pids.max', async () => {
+    const r = await run(
+      `const {spawn}=require('child_process');let fail=0;const kids=[];for(let i=0;i<60;i++){try{const c=spawn('/usr/bin/sleep',['5']);c.on('error',()=>fail++);kids.push(c)}catch{fail++}}setTimeout(()=>{kids.forEach(k=>k.kill());process.stdout.write(JSON.stringify({fail}))},500)`,
+      { risk: 'medium', pids: 16 },
+      opts(),
+    );
+    expect(r.ok).toBe(true);
+    expect((r.output as { fail: number }).fail).toBeGreaterThan(0);
+    const peak = (r.facts?.cgroup as { pidsPeak: number | null }).pidsPeak;
+    if (peak !== null) expect(peak).toBeLessThanOrEqual(16);
+  });
+
+  it('kills detached descendants on timeout and leaves no cgroup behind', async () => {
+    const r = await run(
+      `require('child_process').spawn('/usr/bin/sleep',['60'],{detached:true,stdio:'ignore'}).unref();setInterval(()=>{},1000)`,
+      { risk: 'medium' },
+      opts(),
+      1_500,
+    );
+    expect(r.ok).toBe(false);
+    expect(r.detail).toMatch(/killed after/);
+    expect(readdirSync(cgroupParent!).filter((d) => d.startsWith('run-'))).toEqual([]);
+  });
+
+  it('a production runner runs a low-risk tool with every control on', async () => {
+    const r = await run(`process.stdout.write('1')`, {}, { cgroupParent, production: true });
+    expect(r).toMatchObject({ ok: true, output: 1 });
+    expect(r.enforcement).toMatchObject({ cgroup: true, seccomp: profile.digest });
+    expect(enforcementGaps(baseProfile, r.enforcement, { production: true })).toEqual([]);
+  });
+
+  it('production refuses host network and non-public egress even if configured', async () => {
+    expect((await run(`1`, { network: 'host' }, { cgroupParent, production: true, allowHostNetwork: true })).detail).toMatch(/host network not allowed/);
+    expect(
+      (await run(`1`, { network: 'egress-allowlist', networkAllowlist: ['a.example.com'] }, { cgroupParent, production: true, egress: { enabled: true, allowNonPublic: true } })).detail,
+    ).toMatch(/non-public egress/);
+  });
+});

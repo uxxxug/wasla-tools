@@ -21,6 +21,7 @@ import { isolationProfile } from './policy.js';
 import type { EvidenceLedger } from './evidence.js';
 import type { ToolRegistry } from './registry.js';
 import type { ToolRecord } from './contracts.js';
+import { enforcementGaps, type Enforcement } from './runner/tiers.js';
 
 export class ContractError extends Error {
   constructor(message: string, readonly path: string) {
@@ -97,6 +98,18 @@ export function validateContract(schema: JsonSchema, value: unknown, path = '$')
   }
 }
 
+/** Measured facts an executor returns. `enforcement` is the runner's attestation of the isolation it applied. */
+export interface ExecutorResult {
+  ok: boolean;
+  output?: unknown;
+  detail: string;
+  measuredDigest: string;
+  durationMs: number;
+  enforcement?: Enforcement;
+  /** Resource accounting and egress decisions measured by the runner. */
+  facts?: Record<string, unknown>;
+}
+
 /** Injected by the caller; the orchestrator never executes anything itself. */
 export interface Executor {
   /** Runs one tool with one input. Must return measured facts, never a success claim. */
@@ -108,7 +121,9 @@ export interface Executor {
     input: unknown;
     timeoutMs: number;
     signal: AbortSignal;
-  }): Promise<{ ok: boolean; output?: unknown; detail: string; measuredDigest: string; durationMs: number }>;
+    /** Trace id of the request that started the run; forwarded to runners and recorded in evidence. */
+    correlationId?: string;
+  }): Promise<ExecutorResult>;
 }
 
 export interface OrchestratorDeps {
@@ -118,6 +133,13 @@ export interface OrchestratorDeps {
   now?: () => Date;
   /** Human approval for tools whose profile requires it. */
   approvals?: (tool: ToolRecord, isolation: IsolationProfile) => boolean;
+  /**
+   * When set, a result is verified only if the runner's attested enforcement
+   * meets the tool's tier (`runner/tiers.ts`). The server sets this in
+   * production, so an unsandboxed or under-isolated runner can never yield a
+   * verified run there, whatever it reports as output.
+   */
+  requireEnforcement?: { production?: boolean };
 }
 
 /** Ordered reliability signal: a tool that has never run scores below one that has. */
@@ -342,6 +364,19 @@ export class Orchestrator {
               });
               continue;
             }
+            if (this.deps.requireEnforcement) {
+              const gaps = enforcementGaps(profile, result.enforcement, this.deps.requireEnforcement);
+              if (gaps.length > 0) {
+                stepRun.attempts.push({
+                  toolId: candidate.manifest.id,
+                  startedAt,
+                  endedAt,
+                  outcome: 'refused',
+                  detail: `runner enforcement below the ${profile.risk} tier: ${gaps.join('; ')}`,
+                });
+                continue;
+              }
+            }
             if (result.measuredDigest !== candidate.manifest.source.digest) {
               stepRun.attempts.push({
                 toolId: candidate.manifest.id,
@@ -363,6 +398,9 @@ export class Orchestrator {
                 capability: step.capability,
                 durationMs: result.durationMs,
                 outputDigest: digestOf(result.output),
+                risk: profile.risk,
+                ...(result.enforcement ? { enforcement: { ...result.enforcement } } : {}),
+                ...(result.facts ? { facts: result.facts } : {}),
               },
             });
             stepRun.attempts.push({
