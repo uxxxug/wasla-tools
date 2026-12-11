@@ -18,15 +18,60 @@
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, isAbsolute, join } from 'node:path';
+import type { IsolationProfile } from '../contracts.js';
 import type { Executor } from '../orchestrator.js';
 
 export interface RunnerCommand {
-  /** argv, never a shell string: no interpolation, no quoting bugs. */
-  command: string[];
-  /** File whose bytes are the artifact; its digest is reported back. */
+  /**
+   * Absolute path of the reviewed artifact. Its bytes are read ONCE, hashed,
+   * compared with the manifest digest, and copied into a private snapshot;
+   * the snapshot — never the original path — is what runs. So the file that
+   * was verified is, byte for byte, the file that executes (no TOCTOU, no
+   * "verify one path, run another").
+   */
   artifactPath: string;
+  /**
+   * Optional absolute path of an interpreter (e.g. `/usr/bin/node`). The
+   * runner builds argv itself as `[interpreter, snapshot, ...args]`; there is
+   * no free-form command, so the executed program cannot differ from the
+   * verified artifact. Interpreter flags are not accepted: flags such as
+   * `-e`/`--eval`/`--require`/`--import` would let the interpreter run code
+   * other than the artifact.
+   */
+  interpreter?: string;
+  /** Optional pinned `sha256:` digest of the interpreter binary. */
+  interpreterDigest?: string;
+  /** Arguments passed to the artifact (after it in argv). */
+  args?: string[];
   cwd?: string;
+}
+
+/**
+ * Validates a command table at construction time (fail closed). Exported so
+ * provisioning code and tests can reuse the same rules.
+ */
+export function validateRunnerCommand(id: string, entry: RunnerCommand): string[] {
+  const problems: string[] = [];
+  const legacy = entry as unknown as { command?: unknown };
+  if (legacy.command !== undefined) {
+    problems.push(`${id}: free-form "command" is not supported; use artifactPath (+ interpreter/args) so the verified file is the one executed`);
+  }
+  if (typeof entry.artifactPath !== 'string' || !isAbsolute(entry.artifactPath)) {
+    problems.push(`${id}: artifactPath must be an absolute path`);
+  }
+  if (entry.interpreter !== undefined && (typeof entry.interpreter !== 'string' || !isAbsolute(entry.interpreter))) {
+    problems.push(`${id}: interpreter must be an absolute path (no PATH lookup)`);
+  }
+  if (entry.interpreterDigest !== undefined && !/^sha256:[a-f0-9]{64}$/.test(entry.interpreterDigest)) {
+    problems.push(`${id}: interpreterDigest must be sha256:<64 hex>`);
+  }
+  if (entry.args !== undefined && (!Array.isArray(entry.args) || entry.args.some((a) => typeof a !== 'string'))) {
+    problems.push(`${id}: args must be an array of strings`);
+  }
+  return problems;
 }
 
 export interface LocalRunnerOptions {
@@ -41,7 +86,24 @@ export interface LocalRunnerOptions {
   env?: Record<string, string>;
   /** Extra wall-clock grace after SIGTERM before SIGKILL. */
   killGraceMs?: number;
+  /**
+   * Optional launcher that wraps the final argv (e.g. in a sandbox) and may
+   * refuse to run a profile it cannot enforce. Used by `createSandboxRunner`.
+   */
+  launcher?: Launcher;
 }
+
+export interface LaunchContext {
+  argv: string[];
+  snapshot: string;
+  snapshotDir: string;
+  cwd: string | undefined;
+  isolation: IsolationProfile;
+  env: Record<string, string>;
+}
+
+/** Returns the wrapped argv/env, or `{ refuse }` when the profile cannot be enforced. */
+export type Launcher = (ctx: LaunchContext) => { argv: string[]; env: Record<string, string>; cwd?: string } | { refuse: string };
 
 export function sha256File(path: string): string {
   try {
@@ -66,12 +128,20 @@ function killGroup(pid: number | undefined, signal: NodeJS.Signals): void {
   }
 }
 
+function sha256Bytes(bytes: Buffer): string {
+  return `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+}
+
 export function createLocalRunner(options: LocalRunnerOptions): Executor {
+  const problems = Object.entries(options.commands).flatMap(([id, entry]) => validateRunnerCommand(id, entry));
+  if (problems.length > 0) {
+    throw new Error(`invalid runner command table: ${problems.join('; ')}`);
+  }
   const maxOutputBytes = options.maxOutputBytes ?? 1_000_000;
   const graceMs = options.killGraceMs ?? 250;
 
   return {
-    async execute({ runId, tool, capability, input, timeoutMs, signal }) {
+    async execute({ runId, tool, isolation, capability, input, timeoutMs, signal }) {
       const entry = options.commands[tool.manifest.id];
       const started = Date.now();
       if (!entry) {
@@ -85,17 +155,45 @@ export function createLocalRunner(options: LocalRunnerOptions): Executor {
       // measured again after exit, so a tool that rewrites its own artifact is
       // refused as well.
       const expectedDigest = tool.manifest.source?.digest ?? '';
-      const before = sha256File(entry.artifactPath);
-      if (!expectedDigest || before !== expectedDigest) {
+      if (!expectedDigest) {
+        return { ok: false, detail: 'no reviewed digest for this tool; not executed', measuredDigest: '', durationMs: 0 };
+      }
+      let bytes: Buffer;
+      try {
+        bytes = readFileSync(realpathSync(entry.artifactPath));
+      } catch {
+        return { ok: false, detail: `artifact digest unreadable is not the reviewed ${expectedDigest}; not executed`, measuredDigest: '', durationMs: 0 };
+      }
+      const before = sha256Bytes(bytes);
+      if (before !== expectedDigest) {
         return {
           ok: false,
-          detail: expectedDigest
-            ? `artifact digest ${before || 'unreadable'} is not the reviewed ${expectedDigest}; not executed`
-            : 'no reviewed digest for this tool; not executed',
+          detail: `artifact digest ${before} is not the reviewed ${expectedDigest}; not executed`,
           measuredDigest: before,
           durationMs: 0,
         };
       }
+      if (entry.interpreter && entry.interpreterDigest) {
+        const interp = sha256File(realpathSync(entry.interpreter));
+        if (interp !== entry.interpreterDigest) {
+          return {
+            ok: false,
+            detail: `interpreter digest ${interp || 'unreadable'} is not the pinned ${entry.interpreterDigest}; not executed`,
+            measuredDigest: before,
+            durationMs: 0,
+          };
+        }
+      }
+      // Snapshot the exact verified bytes into a private directory and run the
+      // snapshot: a swap of the original path after the check cannot change
+      // what executes.
+      const snapshotDir = mkdtempSync(join(tmpdir(), 'wasla-run-'));
+      chmodSync(snapshotDir, 0o700);
+      const snapshot = join(snapshotDir, basename(entry.artifactPath));
+      writeFileSync(snapshot, bytes, { mode: 0o500 });
+      const argv = entry.interpreter
+        ? [entry.interpreter, snapshot, ...(entry.args ?? [])]
+        : [snapshot, ...(entry.args ?? [])];
 
       const env: Record<string, string> = {
         PATH: '/usr/local/bin:/usr/bin:/bin',
@@ -105,9 +203,19 @@ export function createLocalRunner(options: LocalRunnerOptions): Executor {
         WASLA_CAPABILITY: capability,
       };
 
-      const child = spawn(entry.command[0]!, entry.command.slice(1), {
-        cwd: entry.cwd,
-        env,
+      let launch: { argv: string[]; env: Record<string, string>; cwd?: string } = { argv, env, cwd: entry.cwd ?? snapshotDir };
+      if (options.launcher) {
+        const wrapped = options.launcher({ argv, snapshot, snapshotDir, cwd: entry.cwd, isolation, env });
+        if ('refuse' in wrapped) {
+          rmSync(snapshotDir, { recursive: true, force: true });
+          return { ok: false, detail: `isolation not enforceable: ${wrapped.refuse}; not executed`, measuredDigest: before, durationMs: 0 };
+        }
+        launch = wrapped;
+      }
+
+      const child = spawn(launch.argv[0]!, launch.argv.slice(1), {
+        cwd: launch.cwd,
+        env: launch.env,
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: true,
       });
@@ -163,7 +271,8 @@ export function createLocalRunner(options: LocalRunnerOptions): Executor {
       killGroup(child.pid, 'SIGKILL');
 
       const durationMs = Date.now() - started;
-      const measuredDigest = sha256File(entry.artifactPath);
+      const measuredDigest = sha256File(snapshot);
+      rmSync(snapshotDir, { recursive: true, force: true });
 
       if (killedFor === 'timeout') {
         return { ok: false, detail: `killed after ${timeoutMs}ms`, measuredDigest, durationMs };

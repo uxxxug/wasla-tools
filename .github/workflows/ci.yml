@@ -27,11 +27,23 @@ jobs:
         with:
           node-version: "22"
           cache: npm
+      - name: Install the sandbox prerequisites (bubblewrap)
+        # The sandbox runner tests must run, not skip: WASLA_REQUIRE_SANDBOX=1
+        # turns an unavailable sandbox into a failing test file. Ubuntu 24.04
+        # restricts unprivileged user namespaces through AppArmor; the runner
+        # host needs them, so CI enables them the way a runner host must.
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --unshare-all --ro-bind / / -- /usr/bin/true
       - name: Install from the lockfile
         run: npm ci
       - name: Typecheck
         run: npm run typecheck
       - name: Tests
+        env:
+          WASLA_REQUIRE_SANDBOX: "1"
         run: npm test
       - name: Build
         # The compiled output is what a deployment runs; a green typecheck that
