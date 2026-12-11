@@ -14,7 +14,8 @@
  * | `network: 'host'` | refused unless `allowHostNetwork` is set by the operator |
  * | `filesystem: 'read-only'` | host `/usr` read-only, artifact read-only at `/tool`, private size-capped `/tmp` |
  * | `filesystem: 'workspace'` | as above plus a private size-capped writable `/workspace` (cwd) |
- * | `memoryMb` | cgroup v2 `memory.max` + `memory.swap.max=0` for the whole run (`cgroup.ts`); `RLIMIT_DATA` via `prlimit` when no cgroup is in use |
+ * | `memoryMb` | cgroup v2 `memory.max` + `memory.swap.max=0` for the whole run (`cgroup.ts`); without a cgroup only `RLIMIT_DATA` = `memoryMb` + the interpreter's measured reservation (`rlimit.ts`), a per-process approximation |
+ * | disk I/O | cgroup v2 `io.max` (rbps/wbps/riops/wiops) on the disks behind the run's read paths when `io` is delegated; degraded (attested `io: false`) otherwise |
  * | `pids` | new PID namespace + `RLIMIT_NPROC` inside the new user namespace + cgroup `pids.max` |
  * | `cpus` | CPU affinity (`taskset`) to that many cores + cgroup `cpu.max` quota |
  * | syscalls | custom seccomp deny-list (`seccomp.ts`) loaded by `bwrap --seccomp`; no profile for the host arch is a refusal |
@@ -30,9 +31,10 @@
 
 import { chmodSync, existsSync, lstatSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import type { Executor } from '../orchestrator.js';
-import { createRunCgroup, probeCgroupParent, type CgroupProbe, type RunCgroup } from './cgroup.js';
+import { blockDevicesFor, createRunCgroup, DEFAULT_IO_LIMITS, probeCgroupParent, type CgroupProbe, type IoLimits, type RunCgroup } from './cgroup.js';
+import { MIB, measureBaselines } from './rlimit.js';
 import { parseAllowlist, RELAY_PORT, RELAY_SOURCE, startEgressProxy, type EgressProxy, type EgressRule } from './egress.js';
 import { createLocalRunner, type Launch, type Launcher, type LocalRunnerOptions } from './local.js';
 import { seccompProfile } from './seccomp.js';
@@ -77,6 +79,17 @@ export interface SandboxRunnerOptions extends Omit<LocalRunnerOptions, 'launcher
     maxConnections?: number;
     maxBytesPerTunnel?: number;
   };
+  /**
+   * cgroup `io.max` limits per run (bytes/s and IO/s on each backing disk).
+   * Applied whenever the io controller is delegated; `required` refuses runs
+   * when it is not (env `RUNNER_REQUIRE_IO_LIMITS=1`).
+   */
+  io?: { rbpsBytes?: number; wbpsBytes?: number; riops?: number; wiops?: number; required?: boolean };
+  /**
+   * Internal: per-interpreter RLIMIT_DATA baseline in MiB, used only without
+   * a cgroup (see rlimit.ts). Measured by createSandboxRunner.
+   */
+  dataBaselineMb?: Map<string, number>;
   /** Internal: result of probing `cgroupParent` (set by createSandboxRunner). */
   cgroupProbe?: CgroupProbe;
 }
@@ -117,6 +130,11 @@ export function bwrapLauncher(options: SandboxRunnerOptions): Launcher {
   const production = options.production ?? false;
   const seccomp = seccompProfile();
   const cgroupProbe: CgroupProbe = options.cgroupProbe ?? (options.cgroupParent ? probeCgroupParent(options.cgroupParent) : { ok: false, reason: 'no cgroup parent configured' });
+  const ioRequired = options.io?.required ?? false;
+  const ioLimits = { ...DEFAULT_IO_LIMITS, ...Object.fromEntries(Object.entries(options.io ?? {}).filter(([k, v]) => k !== 'required' && v !== undefined)) } as Omit<IoLimits, 'devices'>;
+  for (const [k, v] of Object.entries(ioLimits)) {
+    if (!Number.isInteger(v) || v <= 0) throw new Error(`io.${k} must be a positive integer`);
+  }
 
   return async ({ runId, argv, snapshot, snapshotDir, isolation, env }) => {
     if (!isolation || typeof isolation !== 'object') return { refuse: 'no isolation profile' };
@@ -174,6 +192,29 @@ export function bwrapLauncher(options: SandboxRunnerOptions): Launcher {
       mounts.push('--ro-bind', realpathSync(interp), interp);
     }
 
+    // Disk I/O: limit the disks behind everything the run can read.
+    let io: IoLimits | undefined;
+    let ioUnavailable: string | undefined;
+    if (!cgroupProbe.ok) ioUnavailable = cgroupProbe.reason;
+    else if (!cgroupProbe.io.ok) ioUnavailable = cgroupProbe.io.reason;
+    else {
+      try {
+        const paths = ['/usr', snapshotDir, ...(interp ? [realpathSync(interp)] : [])];
+        const { devices, unbacked } = blockDevicesFor(paths);
+        if (devices.length === 0) ioUnavailable = `no-block-device: ${unbacked.join(', ')}`;
+        else io = { devices, ...ioLimits };
+      } catch (error) {
+        return { refuse: `could not resolve block devices for io.max: ${(error as Error).message}` };
+      }
+    }
+    if (ioRequired && !io) return { refuse: `this runner requires cgroup io.max limits; ${ioUnavailable}` };
+
+    // Memory: memory.max with a cgroup; otherwise RLIMIT_DATA at the profile's
+    // budget on top of the interpreter's measured reservation (rlimit.ts).
+    const baselineMb = memoryByCgroup ? 0 : interp ? options.dataBaselineMb?.get(interp) : 0;
+    if (baselineMb === undefined) return { refuse: `no measured RLIMIT_DATA baseline for interpreter ${interp}` };
+    const dataLimitBytes = (isolation.memoryMb + baselineMb) * MIB;
+
     const fullEnv = { ...env, ...injected };
     const setenv = Object.entries(fullEnv).flatMap(([k, v]) => ['--setenv', k, v]);
     const fs =
@@ -194,7 +235,7 @@ export function bwrapLauncher(options: SandboxRunnerOptions): Launcher {
     const relay: string[] = [];
     try {
       if (cgroupProbe.ok) {
-        cgroup = createRunCgroup(cgroupProbe.parent, runId, { memoryMb: isolation.memoryMb, pids: isolation.pids, cpus: isolation.cpus });
+        cgroup = createRunCgroup(cgroupProbe.parent, runId, { memoryMb: isolation.memoryMb, pids: isolation.pids, cpus: isolation.cpus }, io);
       }
       if (rules.length > 0) {
         helperDir = mkdtempSync(join(tmpdir(), 'wasla-egress-'));
@@ -256,7 +297,7 @@ export function bwrapLauncher(options: SandboxRunnerOptions): Launcher {
       // With a cgroup, memory.max bounds the whole tree; RLIMIT_DATA would
       // also count address-space reservations (V8 reserves its code range
       // up front) and refuse runtimes that never touch that memory.
-      ...(memoryByCgroup ? [] : [`--data=${isolation.memoryMb * 1024 * 1024}`]),
+      ...(memoryByCgroup ? [] : [`--data=${dataLimitBytes}`]),
       `--nproc=${isolation.pids}`,
       `--fsize=${tmpfsBytes}`,
       '--core=0',
@@ -268,6 +309,7 @@ export function bwrapLauncher(options: SandboxRunnerOptions): Launcher {
       level: 'namespace-sandbox',
       seccomp: seccomp.digest,
       cgroup: Boolean(cgroup),
+      io: Boolean(cgroup && io),
       network: isolation.network === 'host' ? 'host' : rules.length > 0 ? 'egress-proxy' : 'none',
     };
     const launch: Launch = {
@@ -283,6 +325,10 @@ export function bwrapLauncher(options: SandboxRunnerOptions): Launcher {
         const facts: Record<string, unknown> = { seccompProfile: seccomp.name, tier: isolation.risk, production };
         if (cgroup) facts.cgroup = cgroup.finish();
         else facts.cgroup = { unavailable: cgroupProbe.ok ? 'not created' : cgroupProbe.reason };
+        facts.memory = memoryByCgroup
+          ? { mode: 'cgroup', limitBytes: isolation.memoryMb * MIB }
+          : { mode: 'rlimit-data', limitBytes: dataLimitBytes, interpreterBaselineBytes: baselineMb * MIB };
+        if (!io) facts.io = { unavailable: ioUnavailable };
         if (proxy) facts.egress = proxy.log.map((e) => ({ ...e }));
         await release();
         return facts;
@@ -303,5 +349,15 @@ export function createSandboxRunner(options: SandboxRunnerOptions): Executor {
   if (options.production && !seccompProfile()) throw new Error(`no seccomp profile for ${process.arch}; refusing to start a production sandbox`);
   const cgroupProbe = options.cgroupProbe ?? (options.cgroupParent ? probeCgroupParent(options.cgroupParent) : { ok: false as const, reason: 'no cgroup parent configured' });
   if (options.production && !cgroupProbe.ok) throw new Error(`production runner requires delegated cgroup v2: ${cgroupProbe.reason}`);
-  return createLocalRunner({ ...options, launcher: bwrapLauncher({ ...options, cgroupProbe }) });
+  if (options.io?.required && !(cgroupProbe.ok && cgroupProbe.io.ok)) {
+    throw new Error(`runner requires cgroup io.max limits: ${cgroupProbe.ok ? (cgroupProbe.io as { reason: string }).reason : cgroupProbe.reason}`);
+  }
+  // Without a cgroup, RLIMIT_DATA is the memory bound; measure what each
+  // configured interpreter reserves for itself so the bound is memoryMb on top.
+  let dataBaselineMb = options.dataBaselineMb;
+  if (!cgroupProbe.ok && !dataBaselineMb) {
+    const interpreters = Object.values(options.commands).flatMap((c) => (typeof c.interpreter === 'string' && isAbsolute(c.interpreter) && existsSync(c.interpreter) ? [c.interpreter] : []));
+    dataBaselineMb = measureBaselines(interpreters, { bwrapPath: options.bwrapPath ?? '/usr/bin/bwrap', prlimitPath: options.prlimitPath ?? '/usr/bin/prlimit' });
+  }
+  return createLocalRunner({ ...options, launcher: bwrapLauncher({ ...options, cgroupProbe, dataBaselineMb }) });
 }

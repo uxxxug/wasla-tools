@@ -7,7 +7,9 @@
 //   - a critical-risk tool is refused (no VM runner configured);
 //   - an egress-allowlist tool reaches only the proxy, which denies a
 //     destination that is not on the allowlist;
-//   - the runner refuses to start in production without a cgroup parent.
+//   - the runner refuses to start in production without a cgroup parent;
+//   - with RUNNER_REQUIRE_IO_LIMITS=1 (CI): the run is attested `io: true`
+//     and the cgroup facts carry the io.max limits that were read back.
 // Usage: RUNNER_CGROUP_PARENT=/sys/fs/cgroup/... node scripts/prod-smoke.mjs
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
@@ -37,7 +39,8 @@ const commands = join(dir, 'commands.json');
 writeFileSync(commands, JSON.stringify({ 'smoke/echo': { artifactPath: toolFile, interpreter: process.execPath } }));
 const token = randomBytes(24).toString('hex');
 const port = 9300 + Math.floor(Math.random() * 500);
-const baseEnv = { PATH: '/usr/bin:/bin', NODE_ENV: 'production', RUNNER_TOKEN: token, RUNNER_COMMANDS_FILE: commands, RUNNER_PORT: String(port) };
+const requireIo = process.env.RUNNER_REQUIRE_IO_LIMITS === '1';
+const baseEnv = { PATH: '/usr/bin:/bin', NODE_ENV: 'production', RUNNER_TOKEN: token, RUNNER_COMMANDS_FILE: commands, RUNNER_PORT: String(port), ...(requireIo ? { RUNNER_REQUIRE_IO_LIMITS: '1' } : {}) };
 
 const failures = [];
 const check = (cond, message) => {
@@ -86,6 +89,11 @@ try {
     check(low.output?.seccomp === '2', 'tool runs under seccomp filter mode');
     check(low.enforcement?.level === 'namespace-sandbox' && low.enforcement?.cgroup === true && /^sha256:/.test(low.enforcement?.seccomp ?? '') && low.enforcement?.network === 'none', `attested enforcement ${JSON.stringify(low.enforcement)}`);
     check(typeof low.facts?.cgroup?.memoryPeakBytes === 'number' && low.facts.cgroup.memoryPeakBytes > 0, 'cgroup accounting returned');
+    check(low.facts?.memory?.mode === 'cgroup', `memory bound is cgroup memory.max (${JSON.stringify(low.facts?.memory)})`);
+    if (requireIo) {
+      const limits = low.facts?.cgroup?.io?.limits ?? {};
+      check(low.enforcement?.io === true && Object.keys(limits).length > 0 && Object.values(limits).every((l) => /^rbps=\d+ wbps=\d+ riops=\d+ wiops=\d+$/.test(l)), `io.max applied and read back (${JSON.stringify(limits)})`);
+    }
     const critical = await call(profile({ risk: 'critical' }), { text: 'x' });
     check(critical.ok === false && /critical-risk tools require a VM runner/.test(critical.detail), `critical-risk tool refused (${critical.detail})`);
     const egress = await call(profile({ risk: 'medium', network: 'egress-allowlist', networkAllowlist: ['allowed.example.com'] }), { probe: 'egress' });

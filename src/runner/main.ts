@@ -13,6 +13,8 @@
  * | `RUNNER_ALLOW_UNISOLATED=1` | development only: fall back to the unsandboxed local runner; refused when `NODE_ENV=production` |
  * | `NODE_ENV=production` or `RUNNER_PRODUCTION=1` | production posture (below) |
  * | `RUNNER_CGROUP_PARENT` | delegated cgroup v2 directory for per-run cgroups; required in production |
+ * | `RUNNER_IO_RBPS` / `RUNNER_IO_WBPS` / `RUNNER_IO_RIOPS` / `RUNNER_IO_WIOPS` | per-run cgroup `io.max` limits (bytes/s, IO/s); defaults 100 MiB/s, 50 MiB/s, 4000, 2000 |
+ * | `RUNNER_REQUIRE_IO_LIMITS=1` | refuse to start unless the cgroup parent delegates the `io` controller (otherwise runs are degraded to no disk I/O limit, attested `io: false`) |
  * | `RUNNER_EGRESS` | `1` enables the egress allowlist proxy, `0` disables it; on by default in production |
  * | `RUNNER_VM_URL` / `RUNNER_VM_TOKEN` | VM runner host for `critical` tools; without it critical tools are refused |
  *
@@ -31,6 +33,14 @@ import { runnerClient } from './client.js';
 import { createLocalRunner, type RunnerCommand } from './local.js';
 import { createSandboxRunner, sandboxAvailable } from './sandbox.js';
 import { createTieredExecutor } from './tiered.js';
+
+function positiveInt(env: NodeJS.ProcessEnv, name: string): number | undefined {
+  const raw = env[name];
+  if (raw === undefined || raw === '') return undefined;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`${name} must be a positive integer`);
+  return n;
+}
 
 export function runnerFromEnv(env: NodeJS.ProcessEnv = process.env) {
   const token = env.RUNNER_TOKEN ?? '';
@@ -54,6 +64,13 @@ export function runnerFromEnv(env: NodeJS.ProcessEnv = process.env) {
       secrets,
       production,
       cgroupParent: env.RUNNER_CGROUP_PARENT,
+      io: {
+        rbpsBytes: positiveInt(env, 'RUNNER_IO_RBPS'),
+        wbpsBytes: positiveInt(env, 'RUNNER_IO_WBPS'),
+        riops: positiveInt(env, 'RUNNER_IO_RIOPS'),
+        wiops: positiveInt(env, 'RUNNER_IO_WIOPS'),
+        required: env.RUNNER_REQUIRE_IO_LIMITS === '1',
+      },
       egress: { enabled: env.RUNNER_EGRESS === '1' || (production && env.RUNNER_EGRESS !== '0') },
     });
     executor = createTieredExecutor({ sandbox, vm, production });

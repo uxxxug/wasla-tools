@@ -8,7 +8,7 @@ execute tools and does not announce success without evidence.
 ```bash
 npm ci
 npm run typecheck
-npm test          # 213 tests
+npm test          # 226 tests
 npm run check:docs
 ```
 
@@ -46,7 +46,8 @@ src/runner/local.ts     real local executor: hard timeout, scrubbed env, output 
 src/runner/http.ts      authenticated runner endpoint
 src/runner/sandbox.ts   bubblewrap sandbox runner: namespaces, seccomp, cgroups, egress proxy
 src/runner/seccomp.ts   custom seccomp deny-list compiled to cBPF for bwrap --seccomp
-src/runner/cgroup.ts    per-run cgroup v2 limits/accounting, fail-closed delegation probe
+src/runner/cgroup.ts    per-run cgroup v2 limits/accounting (memory, pids, cpu, io.max), fail-closed probe
+src/runner/rlimit.ts    RLIMIT_DATA without a cgroup: memoryMb + measured interpreter reservation
 src/runner/egress.ts    CONNECT proxy enforcing the egress allowlist (public addresses only)
 src/runner/tiers.ts     required isolation per risk tier; attestation gap check
 src/runner/tiered.ts    routes critical tools to a VM runner or refuses
@@ -68,10 +69,10 @@ sandbox.
 
 ## Status
 
-Prototype (213 tests, typecheck + build clean). Not deployed, no real scan
+Prototype (226 tests, typecheck + build clean). Not deployed, no real scan
 performed. The bubblewrap runner enforces namespaces, a custom seccomp profile,
 per-run cgroup v2 limits and an egress allowlist proxy, all exercised in CI on
-ubuntu-24.04 plus a production-mode smoke of the built runner. No VM runner
+ubuntu-24.04 (Node 22, plus a separate Node 26.15.0 job) and a production-mode smoke of the built runner. No VM runner
 exists, so `critical` tools are refused (`docs/INFRA_REQUIREMENTS.md`). See
 `docs/TOOL_PLANE.md` §8 for the untested list.
 

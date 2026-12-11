@@ -52,6 +52,8 @@ export interface Enforcement {
   /** `sha256:` of the loaded seccomp program, or null when none. */
   seccomp: string | null;
   cgroup: boolean;
+  /** cgroup io.max limits applied to the run's disks; absent from runners that predate them. */
+  io?: boolean;
   network: 'none' | 'egress-proxy' | 'host';
 }
 
