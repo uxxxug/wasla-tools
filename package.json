@@ -14,7 +14,9 @@
     "start": "node dist/server.js",
     "start:runner": "node dist/runner/main.js",
     "check:docs": "node scripts/check-docs.mjs",
-    "smoke:prod": "node scripts/prod-smoke.mjs"
+    "smoke:prod": "node scripts/prod-smoke.mjs",
+    "check:licenses": "node scripts/check-licenses.mjs",
+    "test:fuzz": "vitest run tests/fuzz-manifest.test.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

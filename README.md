@@ -8,7 +8,7 @@ execute tools and does not announce success without evidence.
 ```bash
 npm ci
 npm run typecheck
-npm test          # 160 tests
+npm test          # 181 tests
 npm run check:docs
 ```
 
@@ -68,7 +68,7 @@ sandbox.
 
 ## Status
 
-Prototype (160 tests, typecheck + build clean). Not deployed, no real scan
+Prototype (181 tests, typecheck + build clean). Not deployed, no real scan
 performed. The bubblewrap runner enforces namespaces, a custom seccomp profile,
 per-run cgroup v2 limits and an egress allowlist proxy, all exercised in CI on
 ubuntu-24.04 plus a production-mode smoke of the built runner. No VM runner
@@ -86,6 +86,19 @@ exists, so `critical` tools are refused (`docs/INFRA_REQUIREMENTS.md`). See
   Nothing merges automatically; each PR is reviewed and verified by hand.
 - Dependabot vulnerability alerts and automated security fixes are enabled on
   this repository (read back as `enabled: true` on 2026-12-10).
+- CI gates the Tool Plane's own dependency tree on every PR (2026-12-11):
+  `npm audit --audit-level=moderate`, `npm audit signatures` (registry
+  signatures and provenance attestations), an OSV scan of `package-lock.json`
+  with `osv-scanner` v2.7.1 pinned by sha256, a licence gate
+  (`npm run check:licenses`, `scripts/check-licenses.mjs`) that fails on any
+  locked package without a licence or outside the reviewed allow-list (SPDX
+  `AND`/`OR`/`WITH` evaluated), and a CycloneDX SBOM that must be producible.
+- Manifest fuzzing: `tests/fuzz-manifest.test.ts` is a seeded property fuzzer
+  (no extra dependency) over manifest validation, risk/isolation policy, tier
+  enforcement, the egress allowlist parser and the runner command table.
+  `npm test` runs 400 cases per property; CI also runs `npm run test:fuzz`
+  with 20000 cases on the fixed seed and 5000 on a per-run seed. Reproduce a
+  failure with the printed `FUZZ_SEED` (and `FUZZ_RUNS`).
 
 ## Toolchain
 
