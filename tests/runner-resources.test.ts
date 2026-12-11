@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { IsolationProfile, ToolRecord } from '../src/contracts.js';
 import { blockDevicesFor, DEFAULT_IO_LIMITS, probeCgroupParent, splitDev } from '../src/runner/cgroup.js';
 import { sha256File } from '../src/runner/local.js';
-import { BASELINE_STEP_MB, MAX_BASELINE_MB, measureBaselines, measureDataBaselineMb, MIB, startsUnder } from '../src/runner/rlimit.js';
+import { BASELINE_STEP_MB, MAX_BASELINE_MB, measureBaselines, measureDataBaselineMb, MIB, PROBE_TIMEOUT_MS, startsUnder } from '../src/runner/rlimit.js';
 import { createSandboxRunner, sandboxAvailable, type SandboxRunnerOptions } from '../src/runner/sandbox.js';
 import { manifest } from './fixtures.js';
 
@@ -147,7 +147,10 @@ describe.runIf(works)('RLIMIT_DATA in the degraded (no cgroup) memory mode', () 
     clearInterval(timer);
     // A synchronous search would let no timer fire at all.
     expect(ticks).toBeGreaterThan((Date.now() - started) / 10 / 4);
-  });
+    // A full, uncached measurement: on Node 22 it includes one probe that
+    // hangs until PROBE_TIMEOUT_MS (documented in rlimit.ts), plus ~10 fast
+    // probes. Bounded explicitly by that cost, not by the 5 s default.
+  }, PROBE_TIMEOUT_MS + 15_000);
 });
 
 describe.runIf(works && probe.ok)('memory mode with a cgroup', () => {
