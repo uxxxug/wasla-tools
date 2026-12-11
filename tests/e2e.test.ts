@@ -43,8 +43,8 @@ beforeAll(async () => {
 
   const runner = createLocalRunner({
     commands: {
-      [ECHO]: { command: ['node', echoScript], artifactPath: echoScript },
-      [HANG]: { command: ['node', hangScript], artifactPath: hangScript },
+      [ECHO]: { interpreter: process.execPath, artifactPath: echoScript },
+      [HANG]: { interpreter: process.execPath, artifactPath: hangScript },
     },
   });
   const runnerApp = createRunnerServer({ token: RUNNER, executor: runner });
