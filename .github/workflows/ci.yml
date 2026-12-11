@@ -54,6 +54,28 @@ jobs:
           grep -qw cpu /sys/fs/cgroup/wasla/runs/cgroup.subtree_control
       - name: Install from the lockfile
         run: npm ci
+      - name: SCA — npm advisory audit (fails on moderate or worse)
+        run: npm audit --audit-level=moderate
+      - name: SCA — registry signatures and provenance attestations
+        run: npm audit signatures
+      - name: SCA — OSV database scan of the lockfile (pinned, checksum-verified)
+        # A second advisory source (OSV aggregates GHSA, npm and more). The
+        # binary is pinned by version AND sha256 — a release tag is mutable,
+        # the checksum is not.
+        env:
+          OSV_VERSION: v2.7.1
+          OSV_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/osv-scanner" "https://github.com/google/osv-scanner/releases/download/${OSV_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SHA256}  $RUNNER_TEMP/osv-scanner" | sha256sum --check --strict
+          chmod +x "$RUNNER_TEMP/osv-scanner"
+          "$RUNNER_TEMP/osv-scanner" scan source --lockfile package-lock.json
+      - name: Licence gate (every locked package on the reviewed allow-list)
+        run: npm run check:licenses
+      - name: SBOM (CycloneDX) is producible from the lockfile
+        run: |
+          npm sbom --sbom-format cyclonedx > "$RUNNER_TEMP/sbom.cdx.json"
+          node -e 'const s=require(process.argv[1]); if (s.bomFormat!=="CycloneDX"||!Array.isArray(s.components)||s.components.length===0) { console.error("empty or invalid SBOM"); process.exit(1) } console.log(`SBOM: ${s.components.length} components`)' "$RUNNER_TEMP/sbom.cdx.json"
       - name: Typecheck
         run: npm run typecheck
       - name: Tests
@@ -67,6 +89,13 @@ jobs:
         run: |
           echo $$ | sudo tee /sys/fs/cgroup/wasla/runner/cgroup.procs
           npm test
+      - name: Manifest fuzzing (deep run, fixed seed + per-run seed)
+        # The default test step runs 400 cases per property; this step runs
+        # 20000 on the fixed seed (reproducible) and 5000 on a seed derived
+        # from the run id (new ground each run; the seed is printed on failure).
+        run: |
+          FUZZ_RUNS=20000 npm run test:fuzz
+          FUZZ_RUNS=5000 FUZZ_SEED="${GITHUB_RUN_ID}" npm run test:fuzz
       - name: Build
         # The compiled output is what a deployment runs; a green typecheck that
         # never emits does not prove the build works.
