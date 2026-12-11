@@ -13,6 +13,8 @@
  * | `RUNNER_ALLOW_UNISOLATED=1` | development only: fall back to the unsandboxed local runner; refused when `NODE_ENV=production` |
  * | `NODE_ENV=production` or `RUNNER_PRODUCTION=1` | production posture (below) |
  * | `RUNNER_CGROUP_PARENT` | delegated cgroup v2 directory for per-run cgroups; required in production |
+ * | `RUNNER_IO_RBPS` / `RUNNER_IO_WBPS` / `RUNNER_IO_RIOPS` / `RUNNER_IO_WIOPS` | per-run cgroup `io.max` limits (bytes/s, IO/s); defaults 100 MiB/s, 50 MiB/s, 4000, 2000 |
+ * | `RUNNER_REQUIRE_IO_LIMITS=1` | refuse to start unless the cgroup parent delegates the `io` controller (otherwise runs are degraded to no disk I/O limit, attested `io: false`) |
  * | `RUNNER_EGRESS` | `1` enables the egress allowlist proxy, `0` disables it; on by default in production |
  * | `RUNNER_VM_URL` / `RUNNER_VM_TOKEN` | VM runner host for `critical` tools; without it critical tools are refused |
  *
@@ -32,8 +34,18 @@ import { createLocalRunner, type RunnerCommand } from './local.js';
 import { createSandboxRunner, sandboxAvailable } from './sandbox.js';
 import { createTieredExecutor } from './tiered.js';
 
+function positiveInt(env: NodeJS.ProcessEnv, name: string): number | undefined {
+  const raw = env[name];
+  if (raw === undefined || raw === '') return undefined;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`${name} must be a positive integer`);
+  return n;
+}
+
 export function runnerFromEnv(env: NodeJS.ProcessEnv = process.env) {
   const token = env.RUNNER_TOKEN ?? '';
+  // Cheap configuration errors first, before any sandbox probing.
+  if (token.length < 16) throw new Error('runner token must be set and at least 16 characters');
   const file = env.RUNNER_COMMANDS_FILE;
   if (!file) throw new Error('RUNNER_COMMANDS_FILE is required');
   const commands = JSON.parse(readFileSync(file, 'utf8')) as Record<string, RunnerCommand>;
@@ -48,14 +60,23 @@ export function runnerFromEnv(env: NodeJS.ProcessEnv = process.env) {
   const vm = env.RUNNER_VM_URL ? runnerClient({ url: env.RUNNER_VM_URL, token: env.RUNNER_VM_TOKEN }) : undefined;
   let mode: 'sandbox' | 'unisolated';
   let executor;
+  let ready: Promise<void> = Promise.resolve();
   if (sandboxAvailable()) {
     const sandbox = createSandboxRunner({
       commands,
       secrets,
       production,
       cgroupParent: env.RUNNER_CGROUP_PARENT,
+      io: {
+        rbpsBytes: positiveInt(env, 'RUNNER_IO_RBPS'),
+        wbpsBytes: positiveInt(env, 'RUNNER_IO_WBPS'),
+        riops: positiveInt(env, 'RUNNER_IO_RIOPS'),
+        wiops: positiveInt(env, 'RUNNER_IO_WIOPS'),
+        required: env.RUNNER_REQUIRE_IO_LIMITS === '1',
+      },
       egress: { enabled: env.RUNNER_EGRESS === '1' || (production && env.RUNNER_EGRESS !== '0') },
     });
+    ready = sandbox.ready;
     executor = createTieredExecutor({ sandbox, vm, production });
     mode = 'sandbox';
   } else if (env.RUNNER_ALLOW_UNISOLATED === '1' && !production) {
@@ -65,15 +86,24 @@ export function runnerFromEnv(env: NodeJS.ProcessEnv = process.env) {
     throw new Error('sandbox (bwrap/prlimit/taskset) unavailable; refusing to start an unisolated runner');
   }
   const { server } = createRunnerServer({ token, executor });
-  return { server, mode, production, vm: Boolean(vm) };
+  return { server, mode, production, vm: Boolean(vm), ready };
 }
 
 const isMain = process.argv[1]?.endsWith('runner/main.js') || process.argv[1]?.endsWith('runner/main.ts');
 if (isMain) {
-  const { server, mode } = runnerFromEnv();
+  const { server, mode, ready } = runnerFromEnv();
   const port = Number(process.env.RUNNER_PORT ?? 9100);
   const host = process.env.RUNNER_HOST ?? '127.0.0.1';
-  server.listen(port, host, () => {
-    process.stdout.write(`${JSON.stringify({ msg: 'runner listening', host, port, mode })}\n`);
-  });
+  // Listen only once every configured command can run (fail closed).
+  ready.then(
+    () => {
+      server.listen(port, host, () => {
+        process.stdout.write(`${JSON.stringify({ msg: 'runner listening', host, port, mode })}\n`);
+      });
+    },
+    (error: Error) => {
+      process.stderr.write(`${JSON.stringify({ msg: 'runner refused to start', error: error.message })}\n`);
+      process.exit(1);
+    },
+  );
 }

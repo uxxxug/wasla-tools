@@ -2,9 +2,10 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import type { IsolationProfile, ToolRecord } from '../src/contracts.js';
 import { sha256File } from '../src/runner/local.js';
+import { measureBaselines } from '../src/runner/rlimit.js';
 import { createSandboxRunner, sandboxAvailable } from '../src/runner/sandbox.js';
 import { manifest } from './fixtures.js';
 
@@ -59,6 +60,14 @@ async function run(body: string, profile: Partial<IsolationProfile> = {}, extra:
     signal: new AbortController().signal,
   });
 }
+
+// The no-cgroup (RLIMIT_DATA) mode needs the interpreter's measured
+// baseline: a once-per-process runner startup cost that the entry point
+// awaits before listening (SandboxExecutor.ready). Paid here, not by the
+// first test that happens to run without a cgroup.
+beforeAll(async () => {
+  if (works) await measureBaselines([process.execPath], { bwrapPath: '/usr/bin/bwrap', prlimitPath: '/usr/bin/prlimit' });
+}, 60_000);
 
 describe.runIf(works)('sandbox runner (bubblewrap) enforces the isolation profile', () => {
   it('runs a real tool inside the sandbox and returns its JSON', async () => {

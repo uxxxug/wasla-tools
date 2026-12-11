@@ -46,12 +46,10 @@ jobs:
         run: |
           test -f /sys/fs/cgroup/cgroup.controllers
           sudo mkdir -p /sys/fs/cgroup/wasla/runner /sys/fs/cgroup/wasla/runs
-          echo "+memory +pids +cpu" | sudo tee /sys/fs/cgroup/wasla/cgroup.subtree_control
+          echo "+memory +pids +cpu +io" | sudo tee /sys/fs/cgroup/wasla/cgroup.subtree_control
           sudo chown -R "$(id -u):$(id -g)" /sys/fs/cgroup/wasla
-          echo "+memory +pids +cpu" > /sys/fs/cgroup/wasla/runs/cgroup.subtree_control
-          grep -qw memory /sys/fs/cgroup/wasla/runs/cgroup.subtree_control
-          grep -qw pids /sys/fs/cgroup/wasla/runs/cgroup.subtree_control
-          grep -qw cpu /sys/fs/cgroup/wasla/runs/cgroup.subtree_control
+          echo "+memory +pids +cpu +io" > /sys/fs/cgroup/wasla/runs/cgroup.subtree_control
+          for c in memory pids cpu io; do grep -qw "$c" /sys/fs/cgroup/wasla/runs/cgroup.subtree_control; done
       - name: Install from the lockfile
         run: npm ci
       - name: SCA — npm advisory audit (fails on moderate or worse)
@@ -79,12 +77,14 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
       - name: Tests
-        # WASLA_REQUIRE_SANDBOX / WASLA_REQUIRE_CGROUP turn an unavailable
-        # bubblewrap or cgroup delegation into a failing test file instead of
-        # a skipped one, so the seccomp, cgroup and egress tests always run.
+        # WASLA_REQUIRE_SANDBOX / WASLA_REQUIRE_CGROUP / WASLA_REQUIRE_IO turn
+        # an unavailable bubblewrap, cgroup delegation or io controller into a
+        # failing test file instead of a skipped one, so the seccomp, cgroup,
+        # io.max and egress tests always run.
         env:
           WASLA_REQUIRE_SANDBOX: "1"
           WASLA_REQUIRE_CGROUP: "1"
+          WASLA_REQUIRE_IO: "1"
           WASLA_CGROUP_PARENT: /sys/fs/cgroup/wasla/runs
         run: |
           echo $$ | sudo tee /sys/fs/cgroup/wasla/runner/cgroup.procs
@@ -103,8 +103,63 @@ jobs:
       - name: Production-like runner smoke (built dist, NODE_ENV=production)
         env:
           RUNNER_CGROUP_PARENT: /sys/fs/cgroup/wasla/runs
+          RUNNER_REQUIRE_IO_LIMITS: "1"
         run: |
           echo $$ | sudo tee /sys/fs/cgroup/wasla/runner/cgroup.procs
           npm run smoke:prod
       - name: Documentation gate
         run: npm run check:docs
+
+  # The runtime the platform standardises on next. A separate job (not a
+  # matrix over `verify`) so the required check keeps its exact name; it is
+  # not `needs:`-gated, so it always runs and reports on its own.
+  node26:
+    name: node 26.15.0 compatibility (sandbox, cgroup, io, prod smoke)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.15.0"
+          cache: npm
+      - name: Node version is exactly 26.15.0
+        run: test "$(node --version)" = "v26.15.0"
+      - name: Install the sandbox prerequisites (bubblewrap)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --unshare-all --ro-bind / / -- /usr/bin/true
+      - name: Delegate a cgroup v2 subtree to the runner user
+        run: |
+          test -f /sys/fs/cgroup/cgroup.controllers
+          sudo mkdir -p /sys/fs/cgroup/wasla/runner /sys/fs/cgroup/wasla/runs
+          echo "+memory +pids +cpu +io" | sudo tee /sys/fs/cgroup/wasla/cgroup.subtree_control
+          sudo chown -R "$(id -u):$(id -g)" /sys/fs/cgroup/wasla
+          echo "+memory +pids +cpu +io" > /sys/fs/cgroup/wasla/runs/cgroup.subtree_control
+          for c in memory pids cpu io; do grep -qw "$c" /sys/fs/cgroup/wasla/runs/cgroup.subtree_control; done
+      - name: Install from the lockfile
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Tests
+        env:
+          WASLA_REQUIRE_SANDBOX: "1"
+          WASLA_REQUIRE_CGROUP: "1"
+          WASLA_REQUIRE_IO: "1"
+          WASLA_CGROUP_PARENT: /sys/fs/cgroup/wasla/runs
+        run: |
+          echo $$ | sudo tee /sys/fs/cgroup/wasla/runner/cgroup.procs
+          npm test
+      - name: Build
+        run: npm run build
+      - name: Production-like runner smoke (built dist, NODE_ENV=production)
+        env:
+          RUNNER_CGROUP_PARENT: /sys/fs/cgroup/wasla/runs
+          RUNNER_REQUIRE_IO_LIMITS: "1"
+        run: |
+          echo $$ | sudo tee /sys/fs/cgroup/wasla/runner/cgroup.procs
+          npm run smoke:prod
