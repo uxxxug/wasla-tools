@@ -6,6 +6,8 @@
  * trusted until the registry holds evidence for the state it is asserted in.
  */
 
+import type { RunInitiator } from './identity.js';
+
 export type ToolKind =
   | 'oci-image'
   | 'wasm'
@@ -222,4 +224,8 @@ export interface RunRecord {
   /** Final output of the last verified step, if any. */
   result?: unknown;
   failure?: string;
+  /** Core principal that started the run, as Core confirmed it (`identity.ts`). Absent only outside production when no Core is configured. */
+  initiator?: RunInitiator;
+  /** Trace id of the request that started the run (Core's `x-correlation-id` rule); forwarded to the runner and recorded in evidence. */
+  correlationId?: string;
 }

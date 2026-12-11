@@ -1,10 +1,31 @@
 {
   "source": "uxxxug/wasla-core",
-  "commit": "5007a1aac93a24c71c84296ace37772cb0335954",
+  "commit": "d329b7d76b8ebb3ec13e3bc2d9c29596d65fd1b2",
   "path": "contracts/tools/",
   "files": {
     "tool-manifest.v1.schema.json": "sha256:48b5979e0c5187857c08541b38dda3eb16aa81bf9e4ea9d70f8a3d93b480b34f",
     "tool-record.v1.schema.json": "sha256:fae5d1d918905f3cd1e835f84393fbbca13da4e11d3a62e4fbe5ede2b7dbdd42"
   },
-  "note": "Vendored verbatim from Core. Core owns these contracts; this repository consumes them. A byte change here without updating this pin is drift."
+  "note": "Vendored verbatim from Core. Core owns these contracts; this repository consumes them. A byte change here without updating this pin is drift.",
+  "consumes": {
+    "contract": "GET /v1/sessions/current",
+    "file": "contracts/openapi/core-v1.yaml",
+    "schema": "AuthenticatedPrincipal",
+    "required": [
+      "principal_id",
+      "identity_id",
+      "session_id",
+      "organization_ids",
+      "roles",
+      "permissions"
+    ],
+    "roles": [
+      "platform_admin",
+      "org_admin",
+      "org_member",
+      "support_agent",
+      "service"
+    ],
+    "note": "Not vendored (the OpenAPI file is Core's whole surface). The shape src/identity.ts validates is recorded here at the pinned commit; Core's registry check X4 fails when core-v1.yaml changes after this commit, which forces a re-review and a pin bump."
+  }
 }

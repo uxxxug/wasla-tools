@@ -22,6 +22,7 @@ import type { EvidenceLedger } from './evidence.js';
 import type { ToolRegistry } from './registry.js';
 import type { ToolRecord } from './contracts.js';
 import { enforcementGaps, type Enforcement } from './runner/tiers.js';
+import type { RunInitiator } from './identity.js';
 
 export class ContractError extends Error {
   constructor(message: string, readonly path: string) {
@@ -225,13 +226,22 @@ export class Orchestrator {
     return run;
   }
 
-  async run(plan: ExecutionPlan): Promise<RunRecord> {
+  /**
+   * Runs a plan. `context.initiator` is the Core principal that asked for it
+   * and `context.correlationId` the request's trace id; both are copied into
+   * the run record and into every execution evidence record, and the trace id
+   * is forwarded to the runner, so a run can be followed from Core's audit
+   * log to the bytes that executed.
+   */
+  async run(plan: ExecutionPlan, context: { initiator?: RunInitiator; correlationId?: string } = {}): Promise<RunRecord> {
     const record: RunRecord = {
       id: `run-${randomUUID()}`,
       planId: plan.id,
       status: 'running',
       startedAt: this.nowIso(),
       steps: [],
+      ...(context.initiator ? { initiator: { ...context.initiator, roles: [...context.initiator.roles], organizationIds: [...context.initiator.organizationIds] } } : {}),
+      ...(context.correlationId ? { correlationId: context.correlationId } : {}),
     };
     this.runs.set(record.id, record);
 
@@ -337,6 +347,7 @@ export class Orchestrator {
                 input: stepInput,
                 timeoutMs: step.timeoutMs,
                 signal: controller.signal,
+                ...(record.correlationId ? { correlationId: record.correlationId } : {}),
               }),
               deadline,
             ]);
@@ -399,6 +410,18 @@ export class Orchestrator {
                 durationMs: result.durationMs,
                 outputDigest: digestOf(result.output),
                 risk: profile.risk,
+                ...(record.correlationId ? { correlationId: record.correlationId } : {}),
+                ...(record.initiator
+                  ? {
+                      initiator: {
+                        source: record.initiator.source,
+                        principalId: record.initiator.principalId,
+                        identityId: record.initiator.identityId,
+                        sessionId: record.initiator.sessionId,
+                        serviceName: record.initiator.serviceName,
+                      },
+                    }
+                  : {}),
                 ...(result.enforcement ? { enforcement: { ...result.enforcement } } : {}),
                 ...(result.facts ? { facts: result.facts } : {}),
               },

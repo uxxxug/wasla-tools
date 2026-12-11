@@ -80,6 +80,8 @@ curl -sS -X POST "$TOOL_PLANE/v1/plans" -H 'content-type: application/json' \
 ```
 
 ثم `POST /v1/plans/<id>/runs`. النتيجة `verified` تعني: مخرج يطابق العقد + بصمة مطابقة + دليل مسجّل.
+التشغيل يحتاج أيضاً جلسة Core للسائل في `x-wasla-core-session: Bearer <رمز جلسة Core>` (إلزامي في الإنتاج)، ويُفضَّل
+`x-correlation-id` ليُتتبَّع التشغيل من سجلّ تدقيق Core إلى دليل التنفيذ.
 أيّ شيء آخر (`failed`, `blocked`, `unresolved`) ليس نجاحاً ولا يُعرض كنجاح.
 
 ## ٧. ما لا يفعله هذا الدليل
