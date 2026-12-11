@@ -31,6 +31,12 @@ function sameToken(given: string | undefined, expected: string): boolean {
   return timingSafeEqual(a, b);
 }
 
+/** Core's correlation id rule: letters, digits and `. _ : -`, at most 128 characters, sent once. */
+export function correlationIdOf(value: string | string[] | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  return /^[A-Za-z0-9._:-]{1,128}$/.test(value) ? value : undefined;
+}
+
 function send(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(payload) });
@@ -123,6 +129,7 @@ export function createRunnerServer(options: RunnerServerOptions) {
         input: body.input,
         timeoutMs: body.timeoutMs,
         signal: controller.signal,
+        correlationId: correlationIdOf(req.headers['x-correlation-id']),
       });
       return send(res, 200, result);
     } catch (error) {

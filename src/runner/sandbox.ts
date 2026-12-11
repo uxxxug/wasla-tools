@@ -10,26 +10,33 @@
  * | Profile field | Enforcement |
  * | --- | --- |
  * | `network: 'none'` | new network namespace (`--unshare-all`): no interfaces but loopback |
- * | `network: 'egress-allowlist'` | **refused** — bubblewrap cannot filter egress; needs the container runner |
+ * | `network: 'egress-allowlist'` | same empty namespace; the only way out is the runner's CONNECT proxy on a bound Unix socket, enforcing the allowlist (`egress.ts`); refused when the proxy is not enabled |
  * | `network: 'host'` | refused unless `allowHostNetwork` is set by the operator |
  * | `filesystem: 'read-only'` | host `/usr` read-only, artifact read-only at `/tool`, private size-capped `/tmp` |
  * | `filesystem: 'workspace'` | as above plus a private size-capped writable `/workspace` (cwd) |
- * | `memoryMb` | `RLIMIT_DATA` via `prlimit` inside the sandbox (private writable memory) |
- * | `pids` | new PID namespace + `RLIMIT_NPROC` inside the new user namespace |
- * | `cpus` | CPU affinity (`taskset`) to that many cores |
+ * | `memoryMb` | cgroup v2 `memory.max` + `memory.swap.max=0` for the whole run (`cgroup.ts`); `RLIMIT_DATA` via `prlimit` when no cgroup is in use |
+ * | `pids` | new PID namespace + `RLIMIT_NPROC` inside the new user namespace + cgroup `pids.max` |
+ * | `cpus` | CPU affinity (`taskset`) to that many cores + cgroup `cpu.max` quota |
+ * | syscalls | custom seccomp deny-list (`seccomp.ts`) loaded by `bwrap --seccomp`; no profile for the host arch is a refusal |
  * | `secrets` | only the named secrets are injected; a named secret that is not provisioned is a refusal |
  *
- * What it does NOT provide (documented in docs/TOOL_PLANE.md §runner): cgroup
- * accounting, seccomp syscall filtering beyond bubblewrap defaults, and a
- * separate kernel. Tools rated `critical` should run in a VM/microVM runner;
- * `requireVmForCritical` (default true) refuses them here.
+ * The tier a profile carries decides what is mandatory (`tiers.ts`): a run
+ * whose tier needs cgroup limits is refused when the cgroup parent is not
+ * usable, and `production: true` makes cgroups, the egress proxy's public-
+ * address rule and the absence of host network mandatory for every tier.
+ * What it does NOT provide is a separate kernel: tools rated `critical` need a
+ * VM/microVM runner (docs/INFRA_REQUIREMENTS.md) and are always refused here.
  */
 
-import { existsSync, lstatSync, realpathSync } from 'node:fs';
-import { availableParallelism } from 'node:os';
-import { basename } from 'node:path';
+import { chmodSync, existsSync, lstatSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { availableParallelism, tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
 import type { Executor } from '../orchestrator.js';
-import { createLocalRunner, type Launcher, type LocalRunnerOptions } from './local.js';
+import { createRunCgroup, probeCgroupParent, type CgroupProbe, type RunCgroup } from './cgroup.js';
+import { parseAllowlist, RELAY_PORT, RELAY_SOURCE, startEgressProxy, type EgressProxy, type EgressRule } from './egress.js';
+import { createLocalRunner, type Launch, type Launcher, type LocalRunnerOptions } from './local.js';
+import { seccompProfile } from './seccomp.js';
+import { requirementFor, type Enforcement } from './tiers.js';
 
 export interface SandboxRunnerOptions extends Omit<LocalRunnerOptions, 'launcher'> {
   /** Absolute path to bwrap. Default `/usr/bin/bwrap`. */
@@ -53,6 +60,25 @@ export interface SandboxRunnerOptions extends Omit<LocalRunnerOptions, 'launcher
    * `critical` ceiling in policy.ts.
    */
   ceilings?: { memoryMb: number; cpus: number; pids: number };
+  /**
+   * Delegated cgroup v2 directory under which each run gets a leaf cgroup.
+   * Probed once at construction; tiers that require cgroups are refused when
+   * the probe failed.
+   */
+  cgroupParent?: string;
+  /** Production posture: cgroups mandatory for every tier, no host network, public-only egress. */
+  production?: boolean;
+  /** Enforced egress allowlist via the runner's CONNECT proxy. Disabled by default (egress profiles are then refused). */
+  egress?: {
+    enabled: boolean;
+    /** Tests only: allow loopback/private destinations. Refused in production. */
+    allowNonPublic?: boolean;
+    lookup?: (host: string) => Promise<string[]>;
+    maxConnections?: number;
+    maxBytesPerTunnel?: number;
+  };
+  /** Internal: result of probing `cgroupParent` (set by createSandboxRunner). */
+  cgroupProbe?: CgroupProbe;
 }
 
 /** True when the sandbox prerequisites exist on this host. */
@@ -88,7 +114,11 @@ export function bwrapLauncher(options: SandboxRunnerOptions): Launcher {
 
   const ceilings = options.ceilings ?? { memoryMb: 4096, cpus: 4, pids: 512 };
 
-  return ({ argv, snapshot, snapshotDir, isolation, env }) => {
+  const production = options.production ?? false;
+  const seccomp = seccompProfile();
+  const cgroupProbe: CgroupProbe = options.cgroupProbe ?? (options.cgroupParent ? probeCgroupParent(options.cgroupParent) : { ok: false, reason: 'no cgroup parent configured' });
+
+  return async ({ runId, argv, snapshot, snapshotDir, isolation, env }) => {
     if (!isolation || typeof isolation !== 'object') return { refuse: 'no isolation profile' };
     if (!['none', 'egress-allowlist', 'host'].includes(isolation.network)) return { refuse: `unknown network mode ${String(isolation.network)}` };
     if (!['read-only', 'workspace'].includes(isolation.filesystem)) return { refuse: `unknown filesystem mode ${String(isolation.filesystem)}` };
@@ -99,11 +129,30 @@ export function bwrapLauncher(options: SandboxRunnerOptions): Launcher {
     if (requireVm && isolation.risk === 'critical') {
       return { refuse: 'critical-risk tools require a VM runner' };
     }
-    if (isolation.network === 'egress-allowlist') {
-      return { refuse: 'egress allowlist cannot be enforced by the bubblewrap runner' };
+    if (isolation.network === 'egress-allowlist' && !options.egress?.enabled) {
+      return { refuse: 'egress allowlist cannot be enforced by the bubblewrap runner without the egress proxy' };
     }
-    if (isolation.network === 'host' && !options.allowHostNetwork) {
+    if (isolation.network === 'host' && (!options.allowHostNetwork || production)) {
       return { refuse: 'host network not allowed by this runner' };
+    }
+    if (isolation.network === 'host' && !requirementFor(isolation.risk).hostNetwork && isolation.risk !== 'low') {
+      return { refuse: `host network is never permitted for ${isolation.risk}-risk tools` };
+    }
+    if (!seccomp) return { refuse: `no seccomp profile for architecture ${process.arch}` };
+    const required = requirementFor(isolation.risk, { production });
+    if (required.level === 'vm') return { refuse: 'critical-risk tools require a VM runner' };
+    if (required.cgroup && !cgroupProbe.ok) {
+      return { refuse: `${isolation.risk}-risk tools require cgroup v2 resource limits${production ? ' in production' : ''}; ${cgroupProbe.reason}` };
+    }
+    let rules: EgressRule[] = [];
+    if (isolation.network === 'egress-allowlist') {
+      if (production && options.egress?.allowNonPublic) return { refuse: 'non-public egress destinations are never allowed in production' };
+      if (!Array.isArray(isolation.networkAllowlist) || isolation.networkAllowlist.length === 0) return { refuse: 'egress-allowlist profile with an empty allowlist' };
+      try {
+        rules = parseAllowlist(isolation.networkAllowlist);
+      } catch (error) {
+        return { refuse: (error as Error).message };
+      }
     }
     const injected: Record<string, string> = {};
     for (const name of isolation.secrets) {
@@ -115,6 +164,7 @@ export function bwrapLauncher(options: SandboxRunnerOptions): Launcher {
     if (!Number.isInteger(isolation.pids) || isolation.pids <= 0) return { refuse: 'pids must be a positive integer' };
     if (!Number.isInteger(isolation.cpus) || isolation.cpus <= 0) return { refuse: 'cpus must be a positive integer' };
 
+    const memoryByCgroup = cgroupProbe.ok;
     const inside = `/tool/${basename(snapshot)}`;
     const innerArgv = argv.map((a) => (a === snapshot ? inside : a));
     const mounts = rootMounts();
@@ -133,7 +183,48 @@ export function bwrapLauncher(options: SandboxRunnerOptions): Launcher {
     const net = isolation.network === 'host' ? ['--share-net'] : [];
     const cpuCount = Math.max(1, Math.min(isolation.cpus, availableParallelism()));
 
+    // Everything below is created per run and released in finish().
+    let cgroup: RunCgroup | undefined;
+    let proxy: EgressProxy | undefined;
+    let helperDir: string | undefined;
+    const release = async (): Promise<void> => {
+      await proxy?.close();
+      if (helperDir) rmSync(helperDir, { recursive: true, force: true });
+    };
+    const relay: string[] = [];
+    try {
+      if (cgroupProbe.ok) {
+        cgroup = createRunCgroup(cgroupProbe.parent, runId, { memoryMb: isolation.memoryMb, pids: isolation.pids, cpus: isolation.cpus });
+      }
+      if (rules.length > 0) {
+        helperDir = mkdtempSync(join(tmpdir(), 'wasla-egress-'));
+        chmodSync(helperDir, 0o700);
+        writeFileSync(join(helperDir, 'relay.cjs'), RELAY_SOURCE, { mode: 0o400 });
+        proxy = await startEgressProxy({
+          socketPath: join(helperDir, 'proxy.sock'),
+          allow: rules,
+          allowNonPublic: options.egress?.allowNonPublic,
+          lookup: options.egress?.lookup,
+          maxConnections: options.egress?.maxConnections,
+          maxBytesPerTunnel: options.egress?.maxBytesPerTunnel,
+        });
+        const node = realpathSync(process.execPath);
+        if (!node.startsWith('/usr/')) mounts.push('--ro-bind', node, node);
+        mounts.push('--bind', helperDir, '/run/wasla');
+        relay.push(node, '/run/wasla/relay.cjs', '/run/wasla/proxy.sock', String(RELAY_PORT), '--');
+        const proxyUrl = `http://127.0.0.1:${RELAY_PORT}`;
+        for (const k of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY']) setenv.push('--setenv', k, proxyUrl);
+        setenv.push('--setenv', 'NO_PROXY', '', '--setenv', 'NODE_USE_ENV_PROXY', '1');
+      }
+    } catch (error) {
+      cgroup?.finish();
+      await release();
+      return { refuse: `could not prepare the sandbox: ${(error as Error).message}` };
+    }
+
+    const mover = cgroup ? ['/bin/sh', '-c', 'echo $$ > "$1" || exit 125; shift; exec "$@"', 'wasla-cgroup', cgroup.procsFile] : [];
     const wrapped = [
+      ...mover,
       taskset,
       '-c',
       `0-${cpuCount - 1}`,
@@ -142,6 +233,8 @@ export function bwrapLauncher(options: SandboxRunnerOptions): Launcher {
       ...net,
       '--die-with-parent',
       '--new-session',
+      '--seccomp',
+      '3',
       '--clearenv',
       ...setenv,
       ...mounts,
@@ -158,17 +251,44 @@ export function bwrapLauncher(options: SandboxRunnerOptions): Launcher {
       '/tool',
       ...fs,
       '--',
+      ...relay,
       prlimit,
-      `--data=${isolation.memoryMb * 1024 * 1024}`,
+      // With a cgroup, memory.max bounds the whole tree; RLIMIT_DATA would
+      // also count address-space reservations (V8 reserves its code range
+      // up front) and refuse runtimes that never touch that memory.
+      ...(memoryByCgroup ? [] : [`--data=${isolation.memoryMb * 1024 * 1024}`]),
       `--nproc=${isolation.pids}`,
       `--fsize=${tmpfsBytes}`,
       '--core=0',
       '--',
       ...innerArgv,
     ];
-    // The host-side env of bwrap itself carries nothing: everything the tool
-    // sees is set explicitly with --setenv above.
-    return { argv: wrapped, env: { PATH: '/usr/bin:/bin' } };
+    const enforcement: Enforcement = {
+      runner: 'bubblewrap',
+      level: 'namespace-sandbox',
+      seccomp: seccomp.digest,
+      cgroup: Boolean(cgroup),
+      network: isolation.network === 'host' ? 'host' : rules.length > 0 ? 'egress-proxy' : 'none',
+    };
+    const launch: Launch = {
+      // The host-side env of bwrap itself carries nothing: everything the
+      // tool sees is set explicitly with --setenv above.
+      argv: wrapped,
+      env: { PATH: '/usr/bin:/bin' },
+      extraFds: [seccomp.program],
+      enforcement,
+      redact: Object.values(injected),
+      killAll: () => cgroup?.kill(),
+      finish: async () => {
+        const facts: Record<string, unknown> = { seccompProfile: seccomp.name, tier: isolation.risk, production };
+        if (cgroup) facts.cgroup = cgroup.finish();
+        else facts.cgroup = { unavailable: cgroupProbe.ok ? 'not created' : cgroupProbe.reason };
+        if (proxy) facts.egress = proxy.log.map((e) => ({ ...e }));
+        await release();
+        return facts;
+      },
+    };
+    return launch;
   };
 }
 
@@ -180,5 +300,8 @@ export function createSandboxRunner(options: SandboxRunnerOptions): Executor {
   ] as const) {
     if (!existsSync(path)) throw new Error(`sandbox runner requires ${name} at ${path}`);
   }
-  return createLocalRunner({ ...options, launcher: bwrapLauncher(options) });
+  if (options.production && !seccompProfile()) throw new Error(`no seccomp profile for ${process.arch}; refusing to start a production sandbox`);
+  const cgroupProbe = options.cgroupProbe ?? (options.cgroupParent ? probeCgroupParent(options.cgroupParent) : { ok: false as const, reason: 'no cgroup parent configured' });
+  if (options.production && !cgroupProbe.ok) throw new Error(`production runner requires delegated cgroup v2: ${cgroupProbe.reason}`);
+  return createLocalRunner({ ...options, launcher: bwrapLauncher({ ...options, cgroupProbe }) });
 }

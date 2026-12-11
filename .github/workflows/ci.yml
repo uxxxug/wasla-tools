@@ -37,17 +37,45 @@ jobs:
           sudo apt-get install -y -q bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           bwrap --unshare-all --ro-bind / / -- /usr/bin/true
+      - name: Delegate a cgroup v2 subtree to the runner user
+        # The production runner host does this with systemd (Delegate=yes);
+        # see docs/INFRA_REQUIREMENTS.md. `wasla/runner` holds the test
+        # process, `wasla/runs` gets one leaf cgroup per tool run. Moving a
+        # process between them needs write access to their common ancestor
+        # (`wasla`), which is why both live under one delegated directory.
+        run: |
+          test -f /sys/fs/cgroup/cgroup.controllers
+          sudo mkdir -p /sys/fs/cgroup/wasla/runner /sys/fs/cgroup/wasla/runs
+          echo "+memory +pids +cpu" | sudo tee /sys/fs/cgroup/wasla/cgroup.subtree_control
+          sudo chown -R "$(id -u):$(id -g)" /sys/fs/cgroup/wasla
+          echo "+memory +pids +cpu" > /sys/fs/cgroup/wasla/runs/cgroup.subtree_control
+          grep -qw memory /sys/fs/cgroup/wasla/runs/cgroup.subtree_control
+          grep -qw pids /sys/fs/cgroup/wasla/runs/cgroup.subtree_control
+          grep -qw cpu /sys/fs/cgroup/wasla/runs/cgroup.subtree_control
       - name: Install from the lockfile
         run: npm ci
       - name: Typecheck
         run: npm run typecheck
       - name: Tests
+        # WASLA_REQUIRE_SANDBOX / WASLA_REQUIRE_CGROUP turn an unavailable
+        # bubblewrap or cgroup delegation into a failing test file instead of
+        # a skipped one, so the seccomp, cgroup and egress tests always run.
         env:
           WASLA_REQUIRE_SANDBOX: "1"
-        run: npm test
+          WASLA_REQUIRE_CGROUP: "1"
+          WASLA_CGROUP_PARENT: /sys/fs/cgroup/wasla/runs
+        run: |
+          echo $$ | sudo tee /sys/fs/cgroup/wasla/runner/cgroup.procs
+          npm test
       - name: Build
         # The compiled output is what a deployment runs; a green typecheck that
         # never emits does not prove the build works.
         run: npm run build
+      - name: Production-like runner smoke (built dist, NODE_ENV=production)
+        env:
+          RUNNER_CGROUP_PARENT: /sys/fs/cgroup/wasla/runs
+        run: |
+          echo $$ | sudo tee /sys/fs/cgroup/wasla/runner/cgroup.procs
+          npm run smoke:prod
       - name: Documentation gate
         run: npm run check:docs

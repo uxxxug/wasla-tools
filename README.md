@@ -8,7 +8,7 @@ execute tools and does not announce success without evidence.
 ```bash
 npm ci
 npm run typecheck
-npm test          # 102 tests
+npm test          # 160 tests
 npm run check:docs
 ```
 
@@ -28,6 +28,7 @@ against the reviewed artifact digest.
 | [`docs/ADR-0025-tool-plane-placement.md`](docs/ADR-0025-tool-plane-placement.md) | Why the plane lives outside Core, and what was rejected |
 | [`docs/INGESTION_RUNBOOK.md`](docs/INGESTION_RUNBOOK.md) | Step-by-step ingestion with the evidence each step must produce |
 | [`docs/LANDING_PLAN.md`](docs/LANDING_PLAN.md) | Which files land in which repository, in what order |
+| [`docs/INFRA_REQUIREMENTS.md`](docs/INFRA_REQUIREMENTS.md) | Runner host requirements: cgroup v2 delegation, user namespaces, egress, and the VM runner host critical tools need |
 
 ## Layout
 
@@ -43,6 +44,14 @@ src/validate.ts         manifest gate (contract + cross-field rules)
 src/store.ts            atomic state snapshot; verified restore
 src/runner/local.ts     real local executor: hard timeout, scrubbed env, output cap
 src/runner/http.ts      authenticated runner endpoint
+src/runner/sandbox.ts   bubblewrap sandbox runner: namespaces, seccomp, cgroups, egress proxy
+src/runner/seccomp.ts   custom seccomp deny-list compiled to cBPF for bwrap --seccomp
+src/runner/cgroup.ts    per-run cgroup v2 limits/accounting, fail-closed delegation probe
+src/runner/egress.ts    CONNECT proxy enforcing the egress allowlist (public addresses only)
+src/runner/tiers.ts     required isolation per risk tier; attestation gap check
+src/runner/tiered.ts    routes critical tools to a VM runner or refuses
+src/runner/client.ts    HTTP client for a runner's /v1/execute
+scripts/prod-smoke.mjs  production-like smoke of the built runner (CI)
 scripts/check-docs.mjs  doc gate: every module documented, every doc linked
 schemas/                tool-manifest/tool-record v1, vendored from Core with PIN.json
 ```
@@ -59,9 +68,12 @@ sandbox.
 
 ## Status
 
-Prototype, tested locally (102 tests, typecheck + build clean). Not deployed, no
-real scan performed, no container/VM runner. The HTTP surface is authenticated
-and state survives a restart. See `docs/TOOL_PLANE.md` §8 for the untested list.
+Prototype (160 tests, typecheck + build clean). Not deployed, no real scan
+performed. The bubblewrap runner enforces namespaces, a custom seccomp profile,
+per-run cgroup v2 limits and an egress allowlist proxy, all exercised in CI on
+ubuntu-24.04 plus a production-mode smoke of the built runner. No VM runner
+exists, so `critical` tools are refused (`docs/INFRA_REQUIREMENTS.md`). See
+`docs/TOOL_PLANE.md` §8 for the untested list.
 
 ## Supply chain
 
