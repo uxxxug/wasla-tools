@@ -182,9 +182,13 @@ export function createVMExecutor(options: VMExecutorOptions = {}): Executor {
         return { ok: false, detail: `vm attestation rejected: ${attestationProblems.join('; ')}`, measuredDigest: '', durationMs: result.durationMs };
       }
       const attestation = result.attestation!;
+      const measured = (result.facts?.vm ?? {}) as Record<string, unknown>;
       const facts = {
         ...result.facts,
         vm: {
+          // Backend measurements (cgroup usage and limits, destroy proof, VMM
+          // seccomp sample) are kept; attested fields below take precedence.
+          ...measured,
           backend: attestation.backend,
           instanceId: attestation.instanceId,
           ephemeral: attestation.ephemeral,
@@ -192,6 +196,8 @@ export function createVMExecutor(options: VMExecutorOptions = {}): Executor {
           kvm: attestation.kvm,
           guest: attestation.guest,
           artifactDigest: attestation.artifactDigest,
+          kernel: attestation.kernel,
+          resources: attestation.resources,
           ...(attestation.egress ? { egress: attestation.egress } : {}),
         },
       };

@@ -8,7 +8,8 @@ execute tools and does not announce success without evidence.
 ```bash
 npm ci
 npm run typecheck
-npm test          # 256 tests
+npm test          # 275 tests; the 13 real-KVM tests skip without /dev/kvm
+npm run test:kvm  # real Firecracker microVMs (needs /dev/kvm, RUNNER_GUEST_DIR, RUNNER_VM_CGROUP_PARENT)
 npm run check:docs
 ```
 
@@ -29,6 +30,10 @@ against the reviewed artifact digest.
 | [`docs/INGESTION_RUNBOOK.md`](docs/INGESTION_RUNBOOK.md) | Step-by-step ingestion with the evidence each step must produce |
 | [`docs/LANDING_PLAN.md`](docs/LANDING_PLAN.md) | Which files land in which repository, in what order |
 | [`docs/INFRA_REQUIREMENTS.md`](docs/INFRA_REQUIREMENTS.md) | Runner host requirements: cgroup v2 delegation, user namespaces, egress, and the VM runner host critical tools need |
+| [`docs/ADR-0026-firecracker-vm-runner.md`](docs/ADR-0026-firecracker-vm-runner.md) | Firecracker microVMs on KVM for critical tools; pinned guest; residual risks |
+| [`docs/ROADMAP.md`](docs/ROADMAP.md) | What is done, in progress and next for the tool plane |
+| [`docs/EXECUTION_LOG.md`](docs/EXECUTION_LOG.md) | Dated record of merged batches with PRs and CI runs |
+| [`docs/RISK_REGISTER.md`](docs/RISK_REGISTER.md) | Open risks, owner, mitigation and status |
 
 ## Layout
 
@@ -55,10 +60,14 @@ src/runner/client.ts    HTTP client for a runner's /v1/execute
 src/runner/vm/contracts.ts    VM request/response, job lifecycle, pinned guest image, attestation shape
 src/runner/vm/attestation.ts  verifies a VM attestation against the request and pinned image
 src/runner/vm/backend.ts      VMBackend interface and the fail-closed VM executor
-src/runner/vm/firecracker.ts  Firecracker skeleton: refuses without /dev/kvm or an implementation
-src/runner/vm/main.ts         VM runner entry point; refuses to start without a usable backend
+src/runner/vm/firecracker.ts  Firecracker backend: one fresh microVM per run on KVM, destroyed and attested
+src/runner/vm/guest-protocol.ts  job/result disk framing shared with the guest agent
+src/runner/vm/main.ts         VM runner entry point; refuses to start without KVM and pinned assets
+guest/IMAGE.json        pinned Firecracker, seccomp, kernel, base rootfs and rebuilt rootfs digests
+guest/build.sh          reproducible guest build; every input and output digest-checked
+guest/rootfs/           guest init (PID 1) and agent (runs one tool, reports, resets the VM)
 scripts/prod-smoke.mjs  production-like smoke of the built runner (CI)
-scripts/vm-probe.mjs    CI probe: VM isolation BLOCKED without a KVM-backed execution path
+scripts/vm-probe.mjs    VM isolation probe: VERIFIED only after a real boot passes attestation; else BLOCKED
 scripts/check-docs.mjs  doc gate: every module documented, every doc linked
 schemas/                tool-manifest/tool-record v1, vendored from Core with PIN.json
 ```
@@ -75,13 +84,15 @@ sandbox.
 
 ## Status
 
-Prototype (256 tests, typecheck + build clean). Not deployed, no real scan
+Prototype (275 tests + 13 real-KVM tests, typecheck + build clean). Not deployed, no real scan
 performed. The bubblewrap runner enforces namespaces, a custom seccomp profile,
 per-run cgroup v2 limits and an egress allowlist proxy, all exercised in CI on
-ubuntu-24.04 (Node 22, plus a separate Node 26.15.0 job) and a production-mode smoke of the built runner. A VM
-contract, attestation verification, job lifecycle and Firecracker skeleton exist, but the real-isolation proof is
-**BLOCKED**: there is no KVM host and no Firecracker execution path, so `scripts/vm-probe.mjs` reports BLOCKED and
-`critical` tools are still refused (`docs/INFRA_REQUIREMENTS.md`). See `docs/TOOL_PLANE.md` §8 for the untested list.
+ubuntu-24.04 (Node 22, plus a separate Node 26.15.0 job) and a production-mode smoke of the built runner.
+`critical` tools run only in Firecracker microVMs on KVM: one fresh VM per execution from a digest-pinned,
+reproducibly built guest, destroyed afterwards, with a host-checked attestation (distinct guest kernel boot,
+pinned digests, VMM seccomp, cgroup limits). The CI job `vm isolation (KVM, Firecracker microVM)` proves this
+on a real KVM host for every PR. No production KVM host is provisioned yet, so in a deployment without
+`RUNNER_VM_URL` `critical` tools are still refused (`docs/INFRA_REQUIREMENTS.md` §4, ADR 0026). See `docs/TOOL_PLANE.md` §8 for the untested list.
 
 ## Core identity
 

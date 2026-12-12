@@ -36,6 +36,42 @@ function sameList(a: string[], b: string[]): boolean {
   return a.length === b.length && a.every((value, index) => value === b[index]);
 }
 
+const BOOT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** The job must have run on a kernel of its own: a distinct boot from the host's. */
+function kernelProblems(a: VMAttestation): string[] {
+  const k = a.kernel;
+  if (!k || typeof k !== 'object') return ['attestation does not record the guest kernel'];
+  const problems: string[] = [];
+  for (const field of ['guestRelease', 'guestVersion', 'hostRelease'] as const) {
+    if (typeof k[field] !== 'string' || k[field].trim() === '') problems.push(`attestation kernel.${field} is missing`);
+  }
+  for (const field of ['guestBootId', 'hostBootId'] as const) {
+    if (typeof k[field] !== 'string' || !BOOT_ID_RE.test(k[field])) problems.push(`attestation kernel.${field} is not a boot id`);
+  }
+  if (problems.length === 0 && k.guestBootId === k.hostBootId) {
+    problems.push('guest boot id equals the host boot id: the job ran on the host kernel, not in a VM');
+  }
+  return problems;
+}
+
+/** The guest must have seen exactly the vCPUs and at most the memory it was configured with, and those must match the profile. */
+function resourceProblems(a: VMAttestation, request: VMRunRequest): string[] {
+  const r = a.resources;
+  if (!r || typeof r !== 'object') return ['attestation does not record the VM resources'];
+  const problems: string[] = [];
+  const ints = ['vcpus', 'memoryMib', 'guestCpus', 'guestMemTotalKb'] as const;
+  for (const field of ints) {
+    if (!Number.isInteger(r[field]) || r[field] <= 0) problems.push(`attestation resources.${field} must be a positive integer`);
+  }
+  if (problems.length > 0) return problems;
+  if (r.vcpus !== request.isolation.cpus) problems.push(`vm had ${r.vcpus} vCPUs; the profile allows ${request.isolation.cpus}`);
+  if (r.memoryMib !== request.isolation.memoryMb) problems.push(`vm had ${r.memoryMib} MiB; the profile allows ${request.isolation.memoryMb}`);
+  if (r.guestCpus !== r.vcpus) problems.push(`guest saw ${r.guestCpus} CPUs; the VM was configured with ${r.vcpus}`);
+  if (r.guestMemTotalKb > r.memoryMib * 1024) problems.push(`guest saw ${r.guestMemTotalKb} KiB; the VM was configured with ${r.memoryMib} MiB`);
+  return problems;
+}
+
 export interface VMAttestationCheck {
   request: VMRunRequest;
   attestation: VMAttestation | undefined;
@@ -60,7 +96,7 @@ export function vmAttestationProblems(check: VMAttestationCheck): string[] {
   const guestProblems = guestImageProblems(a.guest);
   problems.push(...guestProblems.map((problem) => `attested guest image: ${problem}`));
   if (guestProblems.length === 0) {
-    for (const field of ['backend', 'imageRef', 'kernelDigest', 'rootfsDigest', 'vmmDigest'] as const) {
+    for (const field of ['backend', 'imageRef', 'kernelDigest', 'rootfsDigest', 'vmmDigest', 'vmmSeccompDigest'] as const) {
       if (a.guest[field] !== request.image[field]) {
         problems.push(`attested guest image ${field} does not match the pinned image`);
       }
@@ -74,6 +110,10 @@ export function vmAttestationProblems(check: VMAttestationCheck): string[] {
   }
 
   if (!isSha256(a.seccomp)) problems.push('vm tier requires an attested seccomp program');
+  else if (a.seccomp !== request.image.vmmSeccompDigest) problems.push('attested seccomp program is not the pinned VMM filter');
+
+  problems.push(...kernelProblems(a));
+  problems.push(...resourceProblems(a, request));
   if (a.cgroup !== true) problems.push('vm tier requires attested cgroup v2 limits');
 
   if (a.network !== 'none' && a.network !== 'egress-proxy') {

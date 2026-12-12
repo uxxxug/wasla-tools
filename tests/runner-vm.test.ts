@@ -28,6 +28,7 @@ const IMAGE: GuestImage = {
   kernelDigest: sha('1'),
   rootfsDigest: sha('2'),
   vmmDigest: sha('3'),
+  vmmSeccompDigest: sha('c'),
 };
 
 function profile(overrides: Partial<IsolationProfile> = {}): IsolationProfile {
@@ -96,6 +97,14 @@ function attestation(overrides: Partial<VMAttestation> = {}): VMAttestation {
     seccomp: sha('c'),
     cgroup: true,
     network: 'none',
+    kernel: {
+      guestRelease: '6.1.188+',
+      guestVersion: 'Linux version 6.1.188+',
+      guestBootId: '11111111-2222-4333-8444-555555555555',
+      hostRelease: '7.0.0-1020-azure',
+      hostBootId: '99999999-8888-4777-8666-555555555555',
+    },
+    resources: { vcpus: 1, memoryMib: 256, guestCpus: 1, guestMemTotalKb: 220_000 },
     startedAt: '2026-01-01T00:00:00.000Z',
     endedAt: '2026-01-01T00:00:02.000Z',
     ...overrides,
@@ -189,6 +198,28 @@ describe('vm attestation shape', () => {
     expect(vmAttestationProblems({ ...base, attestation: attestation({ kvm: false as true }) })).toContain('attestation does not record a KVM device');
     expect(vmAttestationProblems({ ...base, attestation: attestation({ seccomp: null }) })).toContain('vm tier requires an attested seccomp program');
     expect(vmAttestationProblems({ ...base, attestation: attestation({ cgroup: false }) })).toContain('vm tier requires attested cgroup v2 limits');
+    expect(vmAttestationProblems({ ...base, attestation: attestation({ seccomp: sha('d') }) })).toContain('attested seccomp program is not the pinned VMM filter');
+  });
+
+  it('rejects a run that shared the host kernel (same boot id) or recorded no guest kernel', () => {
+    const base = { request: request(), measuredDigest: DIGEST };
+    const shared = attestation();
+    shared.kernel = { ...shared.kernel, guestBootId: shared.kernel.hostBootId };
+    expect(vmAttestationProblems({ ...base, attestation: shared })).toContain('guest boot id equals the host boot id: the job ran on the host kernel, not in a VM');
+    expect(vmAttestationProblems({ ...base, attestation: attestation({ kernel: undefined as never }) })).toContain('attestation does not record the guest kernel');
+    const garbled = attestation();
+    garbled.kernel = { ...garbled.kernel, guestBootId: 'not-a-boot-id' };
+    expect(vmAttestationProblems({ ...base, attestation: garbled })).toContain('attestation kernel.guestBootId is not a boot id');
+  });
+
+  it('rejects VM resources that differ from the profile or from what the guest saw', () => {
+    const base = { request: request(), measuredDigest: DIGEST };
+    const r = (resources: Partial<VMAttestation['resources']>) => attestation({ resources: { vcpus: 1, memoryMib: 256, guestCpus: 1, guestMemTotalKb: 220_000, ...resources } });
+    expect(vmAttestationProblems({ ...base, attestation: r({ vcpus: 2, guestCpus: 2 }) })).toContain('vm had 2 vCPUs; the profile allows 1');
+    expect(vmAttestationProblems({ ...base, attestation: r({ memoryMib: 512 }) })).toContain('vm had 512 MiB; the profile allows 256');
+    expect(vmAttestationProblems({ ...base, attestation: r({ guestCpus: 4 }) })).toContain('guest saw 4 CPUs; the VM was configured with 1');
+    expect(vmAttestationProblems({ ...base, attestation: r({ guestMemTotalKb: 300 * 1024 }) })).toContain('guest saw 307200 KiB; the VM was configured with 256 MiB');
+    expect(vmAttestationProblems({ ...base, attestation: attestation({ resources: undefined as never }) })).toContain('attestation does not record the VM resources');
   });
 
   it('rejects a guest image or artifact that differs from what was requested', () => {
@@ -235,18 +266,17 @@ describe('firecracker capability detection', () => {
     expect(probe).toMatchObject({ available: false, kvm: false, reason: 'kvm-unavailable' });
   });
 
-  it('still refuses with a KVM device because execution is not implemented', () => {
+  it('still refuses with a KVM device when the pinned VMM, filter, kernel and rootfs are not on disk', () => {
     const probe = firecrackerCapability({ image: IMAGE, devicePresent: () => true });
-    expect(probe).toMatchObject({ available: false, kvm: true, reason: 'execution-not-implemented' });
-    expect(probe.details).toMatch(/not implemented/);
+    expect(probe).toMatchObject({ available: false, kvm: true, reason: 'assets-missing' });
   });
 
-  it('never executes, even when probed directly, and returns a refused lifecycle', async () => {
+  it('never executes without its assets, even when probed directly, and returns a refused lifecycle', async () => {
     const backend = firecrackerBackend({ image: IMAGE, devicePresent: () => true });
     const r = await backend.execute({ ...request(), signal: new AbortController().signal });
     expect(r.ok).toBe(false);
     expect(r.attestation).toBeUndefined();
-    expect(r.detail).toMatch(/firecracker backend refused: execution-not-implemented; not executed/);
+    expect(r.detail).toMatch(/firecracker backend refused: assets-missing .*; not executed/);
     expect(r.lifecycle.map((event) => event.state)).toEqual(['queued', 'refused']);
   });
 });
@@ -379,7 +409,7 @@ describe('critical tools remain refused without a proven VM', () => {
       signal: new AbortController().signal,
     });
     expect(r.ok).toBe(false);
-    expect(r.detail).toMatch(/vm backend unavailable: execution-not-implemented/);
+    expect(r.detail).toMatch(/vm backend unavailable: assets-missing/);
     expect(seen).toEqual([]);
   });
 });
@@ -391,6 +421,7 @@ describe('vm runner startup posture', () => {
     RUNNER_GUEST_KERNEL_DIGEST: IMAGE.kernelDigest,
     RUNNER_GUEST_ROOTFS_DIGEST: IMAGE.rootfsDigest,
     RUNNER_GUEST_VMM_DIGEST: IMAGE.vmmDigest,
+    RUNNER_GUEST_SECCOMP_DIGEST: IMAGE.vmmSeccompDigest,
     ...overrides,
   });
 
@@ -402,10 +433,10 @@ describe('vm runner startup posture', () => {
     expect(() => vmRunnerFromEnv(env({ RUNNER_KVM_PATH: '/dev/kvm-not-present-wasla' }))).toThrow(/kvm-unavailable/);
   });
 
-  it('refuses to start even with a KVM device until execution is implemented', () => {
+  it('refuses to start with a KVM device but no pinned guest assets', () => {
     const dir = mkdtempSync(join(tmpdir(), 'wasla-kvm-'));
     const kvm = join(dir, 'kvm');
     writeFileSync(kvm, '');
-    expect(() => vmRunnerFromEnv(env({ RUNNER_KVM_PATH: kvm }))).toThrow(/execution-not-implemented/);
+    expect(() => vmRunnerFromEnv(env({ RUNNER_KVM_PATH: kvm }))).toThrow(/assets-missing/);
   });
 });
