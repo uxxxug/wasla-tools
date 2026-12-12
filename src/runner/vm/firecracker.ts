@@ -455,7 +455,7 @@ export function firecrackerBackend(options: FirecrackerOptions): FirecrackerBack
       const vmFacts: Record<string, unknown> = {
         instanceId,
         vmm: { exitCode: exit.code, signal: exit.signal, seccompThreads: seccomp, stderrTail: stderr.slice(-2000) },
-        destroyed: { processGone: pidGone, cgroupRemoved, workDirRemoved: workRemoved },
+        teardown: { processGone: pidGone, cgroupRemoved, workDirRemoved: workRemoved },
         ...(usage ? { cgroup: usage } : {}),
         ...(egressOn ? { egress } : {}),
         consoleTail: console.slice(-4000),

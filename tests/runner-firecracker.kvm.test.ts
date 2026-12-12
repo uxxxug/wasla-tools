@@ -92,7 +92,8 @@ type VMFacts = {
   instanceId: string;
   kernel: { guestRelease: string; guestBootId: string; hostRelease: string; hostBootId: string };
   resources: { vcpus: number; memoryMib: number; guestCpus: number; guestMemTotalKb: number };
-  destroyed: { processGone: boolean; cgroupRemoved: boolean; workDirRemoved: boolean };
+  destroyed?: boolean;
+  teardown: { processGone: boolean; cgroupRemoved: boolean; workDirRemoved: boolean };
   cgroup: { limits: { memoryMaxBytes: number; pidsMax: number; cpuMax: string }; removed: boolean; memoryPeakBytes: number | null };
   vmm: { seccompThreads: { threads: number; filtered: number } | null };
   egress?: { decisions: Array<{ host: string; port: number; decision: string }> };
@@ -156,7 +157,8 @@ describe.skipIf(!ready)('firecracker microVM isolation (real KVM)', { timeout: 9
     // VMM seccomp on every thread, instance destroyed.
     expect(vm.vmm.seccompThreads!.threads).toBeGreaterThan(0);
     expect(vm.vmm.seccompThreads!.filtered).toBe(vm.vmm.seccompThreads!.threads);
-    expect(vm.destroyed).toEqual({ processGone: true, cgroupRemoved: true, workDirRemoved: true });
+    expect(vm.teardown).toEqual({ processGone: true, cgroupRemoved: true, workDirRemoved: true });
+    expect(vm.destroyed).toBe(true);
     expect(existsSync(join(CGROUP_PARENT, vm.instanceId))).toBe(false);
     expect(noFirecrackerFor(vm.instanceId)).toBe(true);
   });
@@ -189,7 +191,7 @@ describe.skipIf(!ready)('firecracker microVM isolation (real KVM)', { timeout: 9
     const big = await executor().execute(call('mem', { mib: 400 }));
     expect(big.ok).toBe(false);
     expect(big.detail).toMatch(/^exit |signal|no result|agent error/);
-    expect(vmOf(big).destroyed).toEqual({ processGone: true, cgroupRemoved: true, workDirRemoved: true });
+    expect(vmOf(big).teardown).toEqual({ processGone: true, cgroupRemoved: true, workDirRemoved: true });
   });
 
   it('caps processes inside the guest', async () => {
@@ -221,7 +223,7 @@ describe.skipIf(!ready)('firecracker microVM isolation (real KVM)', { timeout: 9
     expect(r.detail).toMatch(/^vm cancelled; instance destroyed: true$/);
     expect(backend.active()).toEqual([]);
     const vm = (r.facts as { vm: VMFacts }).vm;
-    expect(vm.destroyed).toEqual({ processGone: true, cgroupRemoved: true, workDirRemoved: true });
+    expect(vm.teardown).toEqual({ processGone: true, cgroupRemoved: true, workDirRemoved: true });
     expect(noFirecrackerFor(vm.instanceId)).toBe(true);
   });
 
