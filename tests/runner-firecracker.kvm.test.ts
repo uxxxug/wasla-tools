@@ -271,7 +271,12 @@ describe.skipIf(!ready)('firecracker microVM isolation (real KVM)', { timeout: 9
     expect(vmOf(r).toolLimits).toMatchObject({ memoryMaxBytes: (256 - VM_GUEST_RESERVE_MB) * MIB, pidsMax: 64 });
   });
 
-  it('a VMM crash mid-run is a failed run, never a result, and leaves nothing behind', async () => {
+  // Firecracker traps SIGSEGV in its own handler and exits with a non-zero
+  // code (150); SIGKILL cannot be trapped. Both are crashes mid-run.
+  it.each([
+    ['SIGSEGV', /^vm produced no result: guest wrote no result \(output drive has no result header\); vmm exit (SIGSEGV|[1-9]\d*)$/],
+    ['SIGKILL', /^vm produced no result: guest wrote no result \(output drive has no result header\); vmm exit SIGKILL$/],
+  ] as const)('a VMM crash mid-run (%s) is a failed run, never a result, and leaves nothing behind', async (sig, detail) => {
     const backend = backendWith();
     const started = backend.execute({
       runId: `kvm-crash-${randomUUID().slice(0, 8)}`, toolId: 'wasla-test/sleep', capability: 'test', input: {},
@@ -282,11 +287,12 @@ describe.skipIf(!ready)('firecracker microVM isolation (real KVM)', { timeout: 9
     expect(instanceId).toBeDefined();
     const pids = execFileSync('pgrep', ['-f', '--', `firecracker.*--id ${instanceId}`], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
     expect(pids.length).toBe(1);
-    process.kill(Number(pids[0]), 'SIGSEGV');
+    process.kill(Number(pids[0]), sig);
     const r = await started;
     expect(r.ok).toBe(false);
     expect(r.attestation).toBeUndefined();
-    expect(r.detail).toMatch(/^vm produced no result: guest wrote no result \(output drive has no result header\); vmm exit SIGSEGV$/);
+    expect(r.detail).toMatch(detail);
+    expect(r.detail).not.toMatch(/vmm exit 0$/);
     const vm = (r.facts as { vm: VMFacts }).vm;
     expect(vm.teardown).toEqual(CLEAN);
     expect(backend.active()).toEqual([]);
