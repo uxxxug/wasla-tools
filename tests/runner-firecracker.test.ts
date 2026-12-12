@@ -126,7 +126,7 @@ describe('guest wire protocol', () => {
     const result = parseResult(readFileSync(out));
     expect(result).toMatchObject({ status: 'exited', runId: 'run-py', instanceId: 'vm-py', exitCode: 0 });
     expect(result.stdout?.toString('utf8')).toBe('مرحبا');
-  });
+  }, 20_000); // spawns a real python3; the 5 s harness default is too tight on a loaded runner
 });
 
 describe('vm command table', () => {
@@ -150,7 +150,8 @@ describe('vm command table', () => {
 describe('pinned asset verification', () => {
   it('is available only when KVM is present and every asset hashes to its pin', () => {
     const { assets, image } = fakeAssets();
-    expect(firecrackerCapability({ image, assets, devicePresent: () => true })).toMatchObject({ available: true, kvm: true });
+    expect(firecrackerCapability({ image, assets, devicePresent: () => true, vmmJail: false })).toMatchObject({ available: true, kvm: true });
+    expect(firecrackerCapability({ image, assets, devicePresent: () => true, vmmJail: { bwrapPath: '/nonexistent/bwrap' } })).toMatchObject({ available: false, reason: 'vmm-jail-unavailable' });
     expect(firecrackerCapability({ image, assets, devicePresent: () => false })).toMatchObject({ available: false, reason: 'kvm-unavailable' });
   });
 
@@ -178,7 +179,7 @@ describe('refusals before any VMM is spawned', () => {
     writeFileSync(artifact, 'print("{}")\n');
     const artifactDigest = digestOf(readFileSync(artifact));
     const backend = firecrackerBackend({
-      image, assets, devicePresent: () => true, interpreters: ['/usr/bin/python3'],
+      image, assets, devicePresent: () => true, interpreters: ['/usr/bin/python3'], vmmJail: false,
       commands: { 'acme/tool': { artifactPath: artifact, interpreter: '/usr/bin/python3' } },
       ...extra,
     });
@@ -222,9 +223,13 @@ describe('refusals before any VMM is spawned', () => {
     await refused(run({}, ac.signal), /cancelled before start/);
   });
 
+  it('refuses in production without the VMM jail', async () => {
+    await refused(setup({ production: true, vmmJail: false }).run(), /require the VMM jail in production/);
+  });
+
   it('refuses in production without a cgroup delegation and never allows non-public egress', async () => {
-    await refused(setup({ production: true }).run(), /require a cgroup v2 delegation in production/);
-    const egress = setup({ production: true, egress: { enabled: true, allowNonPublic: true } });
+    await refused(setup({ production: true, vmmJail: { bwrapPath: '/bin/true' } }).run(), /require a cgroup v2 delegation in production/);
+    const egress = setup({ production: true, vmmJail: { bwrapPath: '/bin/true' }, egress: { enabled: true, allowNonPublic: true } });
     await refused(egress.run({ isolation: profile({ network: 'egress-allowlist', networkAllowlist: ['a.example'] }) }), /non-public egress destinations are never allowed in production/);
   });
 

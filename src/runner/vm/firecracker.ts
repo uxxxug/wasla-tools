@@ -34,9 +34,9 @@
  * machine-readable reason and refuses every run.
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { accessSync, constants, createReadStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, createReadStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { release, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import type { VMBackend, VMBackendCapability } from './backend.js';
@@ -116,6 +116,73 @@ export interface FirecrackerOptions {
   io?: { bandwidthBytes: number; ops: number };
   /** Host-side egress proxy for `egress-allowlist` tools. */
   egress?: { enabled: boolean; allowNonPublic?: boolean };
+  /**
+   * Rootless jail around the VMM process (default on, required in production):
+   * `bwrap` with new user, mount, PID, network, IPC, UTS and cgroup
+   * namespaces, all capabilities dropped, an empty root containing only the
+   * pinned assets (read-only), the run's work directory and `/dev/kvm`. A VMM
+   * escape then lands in an empty filesystem with no network and no host
+   * processes visible, instead of the runner user's view of the host.
+   * Firecracker's root `jailer` (chroot + separate uid) is stronger still and
+   * needs a root helper: an owner decision (ADR 0026). `false` disables it
+   * (tests only; refused in production).
+   */
+  vmmJail?: { bwrapPath?: string } | false;
+}
+
+/** Paths of the pinned assets and the work directory inside the VMM jail. */
+const JAIL = { firecracker: '/fc/firecracker', seccompFilter: '/fc/seccomp.bpf', kernel: '/fc/vmlinux', rootfs: '/fc/rootfs.squashfs', work: '/vm' } as const;
+const NAMESPACES = ['user', 'mnt', 'pid', 'net', 'ipc', 'uts', 'cgroup'] as const;
+
+function jailBwrap(options: Pick<FirecrackerOptions, 'vmmJail'>): string | undefined {
+  if (options.vmmJail === false) return undefined;
+  return options.vmmJail?.bwrapPath ?? '/usr/bin/bwrap';
+}
+
+/**
+ * Proves the jail can actually be built on this host (user namespaces may be
+ * restricted, e.g. by AppArmor): runs `true` inside the same namespaces.
+ * The VM runner calls this once at startup and refuses to listen if it fails.
+ */
+export function probeVmmJail(options: Pick<FirecrackerOptions, 'vmmJail'>): { ok: boolean; reason?: string } {
+  const bwrap = jailBwrap(options);
+  if (!bwrap) return { ok: false, reason: 'vmm jail disabled' };
+  const r = spawnSync(bwrap, ['--unshare-all', '--die-with-parent', '--cap-drop', 'ALL', '--ro-bind', '/bin', '/bin', '--ro-bind', '/usr', '/usr', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64', '--', '/bin/true'], { timeout: 10_000, encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } });
+  if (r.error) return { ok: false, reason: `${bwrap}: ${r.error.message}` };
+  if (r.status !== 0) return { ok: false, reason: `${bwrap} could not build the namespaces (exit ${r.status ?? r.signal}): ${(r.stderr ?? '').trim().slice(0, 300)}` };
+  return { ok: true };
+}
+
+/** The VMM process below the jail launcher: the descendant exec'd as `argv0` (Firecracker renames its threads, so not by comm). */
+function findVmmPid(root: number, argv0: string): number | undefined {
+  const queue = [root];
+  const seen = new Set<number>();
+  while (queue.length > 0) {
+    const pid = queue.shift()!;
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    try {
+      if (readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0')[0] === argv0) return pid;
+      for (const tid of readdirSync(`/proc/${pid}/task`)) {
+        const kids = readFileSync(`/proc/${pid}/task/${tid}/children`, 'utf8').trim();
+        if (kids) queue.push(...kids.split(/\s+/).map(Number));
+      }
+    } catch {
+      /* exited meanwhile */
+    }
+  }
+  return undefined;
+}
+
+/** Which namespaces of `pid` differ from this process's (true = isolated from the host runner). */
+function namespacesOf(pid: number): Record<(typeof NAMESPACES)[number], boolean> | null {
+  try {
+    const out = {} as Record<(typeof NAMESPACES)[number], boolean>;
+    for (const ns of NAMESPACES) out[ns] = readlinkSync(`/proc/${pid}/ns/${ns}`) !== readlinkSync(`/proc/self/ns/${ns}`);
+    return out;
+  } catch {
+    return null;
+  }
 }
 
 export function validateVMCommand(id: string, entry: VMCommand, interpreters: string[]): string[] {
@@ -206,6 +273,14 @@ export function firecrackerCapability(options: FirecrackerOptions): VMBackendCap
     accessSync(assets.firecracker, constants.X_OK);
   } catch {
     return { backend: 'firecracker', available: false, kvm: true, reason: 'assets-missing', details: 'firecracker binary is not executable' };
+  }
+  const bwrap = jailBwrap(options);
+  if (bwrap) {
+    try {
+      accessSync(bwrap, constants.X_OK);
+    } catch {
+      return { backend: 'firecracker', available: false, kvm: true, reason: 'vmm-jail-unavailable', details: `${bwrap} (VMM jail) is not executable` };
+    }
   }
   return { backend: 'firecracker', available: true, kvm: true };
 }
@@ -306,6 +381,7 @@ export function firecrackerBackend(options: FirecrackerOptions): FirecrackerBack
       if (!Number.isInteger(iso.cpus) || iso.cpus < 1) return refuse('cpus must be a positive integer');
       if (iso.cpus > ceilings.cpus) return refuse(`cpus ${iso.cpus} above vm ceiling ${ceilings.cpus}`);
       if (!Number.isInteger(iso.pids) || iso.pids < 1) return refuse('pids must be a positive integer');
+      if (production && !jailBwrap(options)) return refuse('vm runs require the VMM jail in production');
       if (production && !cgroupProbe.ok) return refuse(`vm runs require a cgroup v2 delegation in production; ${cgroupProbe.reason}`);
       if (!Number.isFinite(request.timeoutMs) || request.timeoutMs < VM_MIN_TIMEOUT_MS) return refuse(`timeoutMs ${request.timeoutMs} is below the vm minimum of ${VM_MIN_TIMEOUT_MS} (boot is part of the budget)`);
       if (request.signal.aborted) return refuse('cancelled before start');
@@ -353,6 +429,11 @@ export function firecrackerBackend(options: FirecrackerOptions): FirecrackerBack
       const configPath = join(work, 'vm.json');
       const vsockPath = join(work, 'v.sock');
       const egressOn = iso.network === 'egress-allowlist';
+      const bwrap = jailBwrap(options);
+      // Paths as the VMM sees them: inside the jail, or the host paths without one.
+      const at = bwrap
+        ? { ...JAIL, job: `${JAIL.work}/job.img`, out: `${JAIL.work}/out.img`, config: `${JAIL.work}/vm.json`, vsock: `${JAIL.work}/v.sock` }
+        : { ...assets, work, job: jobPath, out: outPath, config: configPath, vsock: vsockPath };
       const toolMemoryMb = iso.memoryMb - VM_GUEST_RESERVE_MB;
       try {
         const job: GuestJob = {
@@ -378,14 +459,14 @@ export function firecrackerBackend(options: FirecrackerOptions): FirecrackerBack
           ? { rate_limiter: { bandwidth: { size: options.io.bandwidthBytes, refill_time: 1000 }, ops: { size: options.io.ops, refill_time: 1000 } } }
           : {};
         const config = {
-          'boot-source': { kernel_image_path: assets.kernel, boot_args: bootArgs },
+          'boot-source': { kernel_image_path: at.kernel, boot_args: bootArgs },
           drives: [
-            { drive_id: 'rootfs', path_on_host: assets.rootfs, is_root_device: true, is_read_only: true, ...limiter },
-            { drive_id: 'job', path_on_host: jobPath, is_root_device: false, is_read_only: true, ...limiter },
-            { drive_id: 'out', path_on_host: outPath, is_root_device: false, is_read_only: false, ...limiter },
+            { drive_id: 'rootfs', path_on_host: at.rootfs, is_root_device: true, is_read_only: true, ...limiter },
+            { drive_id: 'job', path_on_host: at.job, is_root_device: false, is_read_only: true, ...limiter },
+            { drive_id: 'out', path_on_host: at.out, is_root_device: false, is_read_only: false, ...limiter },
           ],
           'machine-config': { vcpu_count: iso.cpus, mem_size_mib: iso.memoryMb, smt: false },
-          ...(egressOn ? { vsock: { guest_cid: GUEST_CID, uds_path: vsockPath } } : {}),
+          ...(egressOn ? { vsock: { guest_cid: GUEST_CID, uds_path: at.vsock } } : {}),
         };
         writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
         if (cgroupProbe.ok) {
@@ -408,7 +489,18 @@ export function firecrackerBackend(options: FirecrackerOptions): FirecrackerBack
         return { ok: false, detail: `vm provisioning failed: ${(error as Error).message}`, measuredDigest: measured, durationMs: Date.now() - t0, lifecycle: events };
       }
 
-      const fcArgv = [assets.firecracker, '--no-api', '--config-file', configPath, '--seccomp-filter', assets.seccompFilter, '--id', instanceId, '--level', 'Warning'];
+      const vmmArgv = [at.firecracker, '--no-api', '--config-file', at.config, '--seccomp-filter', at.seccompFilter, '--id', instanceId, '--level', 'Warning'];
+      const kvmPath = options.kvmPath ?? '/dev/kvm';
+      const fcArgv = bwrap
+        ? [
+            bwrap, '--unshare-all', '--die-with-parent', '--new-session', '--cap-drop', 'ALL',
+            '--dev', '/dev', '--dev-bind', kvmPath, '/dev/kvm',
+            '--ro-bind', assets.firecracker, JAIL.firecracker, '--ro-bind', assets.seccompFilter, JAIL.seccompFilter,
+            '--ro-bind', assets.kernel, JAIL.kernel, '--ro-bind', assets.rootfs, JAIL.rootfs,
+            '--bind', work, JAIL.work, '--ro-bind', jobPath, at.job, '--ro-bind', configPath, at.config,
+            '--chdir', JAIL.work, '--', ...vmmArgv,
+          ]
+        : vmmArgv;
       const argv = cgroup ? ['/bin/sh', '-c', 'echo $$ > "$1" || exit 125; shift; exec "$@"', 'wasla-cgroup', cgroup.procsFile, ...fcArgv] : fcArgv;
       const startedAt = new Date().toISOString();
       mark('running');
@@ -419,11 +511,18 @@ export function firecrackerBackend(options: FirecrackerOptions): FirecrackerBack
       child.stderr.setEncoding('utf8').on('data', (c: string) => (stderr = tail(stderr, c, 8000)));
 
       let killedFor: 'timeout' | 'cancelled' | 'kill-switch' | '' = '';
+      let vmmPid: number | undefined = bwrap ? undefined : child.pid;
+      let jailNs: Record<(typeof NAMESPACES)[number], boolean> | null = null;
       const kill = (reason: 'timeout' | 'cancelled' | 'kill-switch'): void => {
         if (killedFor) return;
         killedFor = reason;
         try {
           if (child.pid) process.kill(-child.pid, 'SIGKILL');
+        } catch {
+          /* already gone */
+        }
+        try {
+          if (vmmPid && vmmPid !== child.pid) process.kill(vmmPid, 'SIGKILL');
         } catch {
           /* already gone */
         }
@@ -435,7 +534,10 @@ export function firecrackerBackend(options: FirecrackerOptions): FirecrackerBack
       const deadline = setTimeout(() => kill('timeout'), request.timeoutMs);
       let seccomp: { threads: number; filtered: number } | null = null;
       const sampler = setInterval(() => {
-        const s = child.pid ? seccompSample(child.pid) : null;
+        if (!vmmPid && child.pid) vmmPid = findVmmPid(child.pid, at.firecracker);
+        if (!vmmPid) return;
+        if (bwrap && !jailNs) jailNs = namespacesOf(vmmPid);
+        const s = seccompSample(vmmPid);
         if (s && s.threads > 0) seccomp = s;
       }, 50);
 
@@ -458,7 +560,7 @@ export function firecrackerBackend(options: FirecrackerOptions): FirecrackerBack
           parseError = (error as Error).message;
         }
       }
-      const pidGone = processGone(child.pid);
+      const pidGone = processGone(child.pid) && processGone(vmmPid);
       const { usage, egress, workRemoved } = await cleanup();
       const cgroupRemoved = cgroup ? usage?.removed === true : true;
       const destroyed = pidGone && cgroupRemoved && workRemoved;
@@ -466,6 +568,7 @@ export function firecrackerBackend(options: FirecrackerOptions): FirecrackerBack
       const vmFacts: Record<string, unknown> = {
         instanceId,
         vmm: { exitCode: exit.code, signal: exit.signal, seccompThreads: seccomp, stderrTail: stderr.slice(-2000) },
+        jail: bwrap ? { kind: 'bwrap', observed: jailNs !== null, namespaces: jailNs } : { kind: 'none' },
         teardown: { processGone: pidGone, cgroupRemoved, workDirRemoved: workRemoved },
         ...(usage ? { cgroup: usage } : {}),
         ...(egressOn ? { egress } : {}),
@@ -480,6 +583,12 @@ export function firecrackerBackend(options: FirecrackerOptions): FirecrackerBack
       if (why === 'timeout') return fail('timed-out', `vm killed by the host after ${request.timeoutMs}ms; instance destroyed: ${destroyed}`);
       if (why) return fail('cancelled', `vm ${why}; instance destroyed: ${destroyed}`);
       if (!destroyed) return fail('failed', `vm instance not fully destroyed (process gone: ${pidGone}, cgroup removed: ${cgroupRemoved}, work dir removed: ${workRemoved})${usage?.leak ? `: ${usage.leak}` : ''}`);
+      if (bwrap) {
+        const ns = jailNs as Record<(typeof NAMESPACES)[number], boolean> | null;
+        const shared = ns ? NAMESPACES.filter((n) => !ns[n]) : [];
+        if (!ns && guest) return fail('failed', 'vmm jail was not observed around the VMM process');
+        if (shared.length > 0) return fail('failed', `vmm jail shared host namespaces: ${shared.join(', ')}`);
+      }
       if (!guest) return fail('failed', `vm produced no result: ${parseError}; vmm exit ${exit.code ?? exit.signal}`);
       if (guest.runId !== request.runId || guest.instanceId !== instanceId) return fail('failed', 'guest result is not bound to this run and instance');
       if (guest.status === 'agent-error') return fail('failed', `guest agent error: ${guest.error ?? 'unknown'}`);

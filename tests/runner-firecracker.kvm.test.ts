@@ -98,7 +98,7 @@ type VMFacts = {
   teardown: { processGone: boolean; cgroupRemoved: boolean; workDirRemoved: boolean };
   cgroup: { limits: { memoryMaxBytes: number; pidsMax: number; cpuMax: string }; removed: boolean; memoryPeakBytes: number | null; cpuUsageUsec: number | null };
   toolLimits?: { memoryMaxBytes: number; memoryPeakBytes: number | null; oomEvents: number; oomKills: number; pidsMax: number; pidsLimitHits: number };
-  vmmExit?: unknown;
+  jail?: { kind: string; observed?: boolean; namespaces?: Record<string, boolean> | null };
   vmm: { seccompThreads: { threads: number; filtered: number } | null };
   egress?: { decisions: Array<{ host: string; port: number; decision: string }> };
 };
@@ -163,6 +163,8 @@ describe.skipIf(!ready)('firecracker microVM isolation (real KVM)', { timeout: 9
     expect(vm.cgroup.limits).toMatchObject({ memoryMaxBytes: (256 + 256) * 1024 * 1024, pidsMax: 33, cpuMax: '100000 100000' });
     // Inside the guest the tool ran in its own cgroup leaf with the requested limits.
     expect(vm.toolLimits).toMatchObject({ memoryMaxBytes: (256 - VM_GUEST_RESERVE_MB) * MIB, pidsMax: 64, oomKills: 0 });
+    // The VMM ran jailed: every namespace differs from the runner's.
+    expect(vm.jail).toEqual({ kind: 'bwrap', observed: true, namespaces: { user: true, mnt: true, pid: true, net: true, ipc: true, uts: true, cgroup: true } });
     // VMM seccomp on every thread, instance destroyed.
     expect(vm.vmm.seccompThreads!.threads).toBeGreaterThan(0);
     expect(vm.vmm.seccompThreads!.filtered).toBe(vm.vmm.seccompThreads!.threads);
@@ -275,7 +277,8 @@ describe.skipIf(!ready)('firecracker microVM isolation (real KVM)', { timeout: 9
   // code (150); SIGKILL cannot be trapped. Both are crashes mid-run.
   it.each([
     ['SIGSEGV', /^vm produced no result: guest wrote no result \(output drive has no result header\); vmm exit (SIGSEGV|[1-9]\d*)$/],
-    ['SIGKILL', /^vm produced no result: guest wrote no result \(output drive has no result header\); vmm exit SIGKILL$/],
+    // Through the jail launcher a SIGKILLed VMM surfaces as 128 + 9.
+    ['SIGKILL', /^vm produced no result: guest wrote no result \(output drive has no result header\); vmm exit (SIGKILL|137)$/],
   ] as const)('a VMM crash mid-run (%s) is a failed run, never a result, and leaves nothing behind', async (sig, detail) => {
     const backend = backendWith();
     const started = backend.execute({
@@ -285,7 +288,7 @@ describe.skipIf(!ready)('firecracker microVM isolation (real KVM)', { timeout: 9
     await new Promise((r) => setTimeout(r, 2_500));
     const [instanceId] = backend.active();
     expect(instanceId).toBeDefined();
-    const pids = execFileSync('pgrep', ['-f', '--', `firecracker.*--id ${instanceId}`], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
+    const pids = execFileSync('pgrep', ['-f', '--', `^/fc/firecracker .*--id ${instanceId}`], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
     expect(pids.length).toBe(1);
     process.kill(Number(pids[0]), sig);
     const r = await started;

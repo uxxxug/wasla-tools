@@ -169,11 +169,13 @@ jobs:
           test -r /dev/kvm -a -w /dev/kvm
           grep -Ec '(vmx|svm)' /proc/cpuinfo
           uname -r
-      - name: Install squashfs-tools
+      - name: Install squashfs-tools and bubblewrap (VMM jail)
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q squashfs-tools
+          sudo apt-get install -y -q squashfs-tools bubblewrap
           mksquashfs -version | head -1
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --unshare-all --ro-bind / / -- /usr/bin/true
       - name: Delegate a cgroup v2 subtree to the runner user
         run: |
           test -f /sys/fs/cgroup/cgroup.controllers

@@ -79,7 +79,7 @@ function setup(mode: Mode, stash: string) {
   writeFileSync(artifact, 'print("{}")\n');
   const workRoot = join(dir, 'work');
   const backend = firecrackerBackend({
-    image, assets, devicePresent: () => true, interpreters: ['/usr/bin/python3'], workRoot,
+    image, assets, devicePresent: () => true, interpreters: ['/usr/bin/python3'], workRoot, vmmJail: false,
     commands: { 'acme/tool': { artifactPath: artifact, interpreter: '/usr/bin/python3' } },
   });
   const run = (runId = `run-${mode}`) => backend.execute({

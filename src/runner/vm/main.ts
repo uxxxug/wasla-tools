@@ -19,6 +19,7 @@
  * | `RUNNER_VM_EGRESS` | `1` enables the host-side egress allowlist proxy over vsock |
  * | `RUNNER_VM_WORK_DIR` | parent of per-run work directories (default `<tmp>/wasla-vm`) |
  * | `RUNNER_KVM_PATH` | KVM device to probe; default `/dev/kvm` |
+ * | `RUNNER_VM_BWRAP` | bubblewrap used to jail the VMM (new user/mount/PID/net/IPC/UTS/cgroup namespaces); default `/usr/bin/bwrap`. The jail is always on; the runner refuses to start if it cannot be built |
  * | `NODE_ENV=production` or `RUNNER_PRODUCTION=1` | production posture |
  * | `RUNNER_PORT` / `RUNNER_HOST` | listen address; default `127.0.0.1:9200` |
  *
@@ -35,7 +36,7 @@ import { join } from 'node:path';
 import { createRunnerServer } from '../http.js';
 import { createVMExecutor } from './backend.js';
 import { type GuestImage } from './contracts.js';
-import { type FirecrackerAssets, type VMCommand, firecrackerBackend, firecrackerCapability } from './firecracker.js';
+import { type FirecrackerAssets, type VMCommand, firecrackerBackend, firecrackerCapability, probeVmmJail } from './firecracker.js';
 
 interface GuestDirDescription {
   image: GuestImage;
@@ -68,12 +69,15 @@ export function vmRunnerFromEnv(env: NodeJS.ProcessEnv = process.env) {
     const described = join(dir, 'image.json');
     if (existsSync(described)) description = JSON.parse(readFileSync(described, 'utf8')) as GuestDirDescription;
   }
-  const base = { image, kvmPath: env.RUNNER_KVM_PATH, ...(assets ? { assets } : {}) };
+  const vmmJail = { bwrapPath: env.RUNNER_VM_BWRAP ?? '/usr/bin/bwrap' };
+  const base = { image, kvmPath: env.RUNNER_KVM_PATH, vmmJail, ...(assets ? { assets } : {}) };
   const capability = firecrackerCapability(base);
   if (!capability.available) {
     const details = capability.details ? `: ${capability.details}` : '';
     throw new Error(`vm runner refused to start: ${capability.reason ?? 'unavailable'}${details}`);
   }
+  const jail = probeVmmJail({ vmmJail });
+  if (!jail.ok) throw new Error(`vm runner refused to start: vmm-jail-unavailable: ${jail.reason}`);
   if (!description) throw new Error('vm runner refused to start: RUNNER_GUEST_DIR has no image.json (guest/build.sh output)');
   for (const field of ['imageRef', 'kernelDigest', 'rootfsDigest', 'vmmDigest', 'vmmSeccompDigest'] as const) {
     if (description.image?.[field] !== image[field]) {
