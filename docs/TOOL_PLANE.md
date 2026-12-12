@@ -51,6 +51,11 @@
 | `src/runner/tiers.ts` | العزل المطلوب لكل طبقة خطر (جدول §٦) و`enforcementGaps` التي تقارن شهادة الـrunner بالمطلوب | اختباران |
 | `src/runner/tiered.ts` | موجّه الطبقات: `critical` إلى runner VM أو رفض «critical-risk tools require a VM runner»، والبقية إلى العزل؛ ويُسقط نتيجة شهادتها أدنى من الطبقة | ٤ اختبارات في `runner-tiered.test.ts` |
 | `src/runner/client.ts` | عميل HTTP لـ`/v1/execute` (مستوى التحكّم ← runner، وموجّه الطبقات ← runner VM): يمرّر `x-correlation-id` ويعيد الشهادة والوقائع كما هي | اختباران |
+| `src/runner/vm/contracts.ts` | عقد مستوى تحكّم VM: طلب التشغيل (الأداة والقدرة والمدخل وملف العزل وبصمة الأثر والمهلة)، صورة ضيف **مثبّتة البصمة** (نواة وrootfs وVMM)، حالة عمل صريحة بانتقالات مسموحة فقط، وشكل شهادة VM (نسخة فريدة عابرة مُدمَّرة، KVM، seccomp، cgroup، شبكة). التحقق دوال نقية بلا تنفيذ | اختبارات في `runner-vm.test.ts`: تثبيت كل مكوّن، رفض شبكة المضيف والمهلة فوق السقف وقائمة خروج غير صالحة، ورفض انتقالات دورة حياة غير قانونية أو ترتيب زمني معكوس |
+| `src/runner/vm/attestation.ts` | التحقق من شهادة VM مقابل الطلب والصورة المثبّتة: المستوى `vm` وKVM ونسخة عابرة مُدمَّرة، تطابق النواة وrootfs وVMM وبصمة الأثر مع المراجَعة والمقيسة، seccomp وcgroup، ومطابقة الشبكة لقائمة السماح مع رفض أي قرار خروج مرفوض أو خارج القائمة | اختبارات في `runner-vm.test.ts`: شهادة مكتملة تمرّ، ورفض نسخة مشتركة أو باقية أو بلا seccomp/cgroup، وصورة أو أثر مغاير، وقائمة خروج مغايرة أو قرار مرفوض |
+| `src/runner/vm/backend.ts` | واجهة `VMBackend` (`capability` و`execute` و`cancel`) و`createVMExecutor`: يرفض الطلب غير الصالح، وغياب الخلفية، وخلفية غير متاحة، ويفرض المهلة بنفسه ويطلق قتل النسخة عند التجاوز أو الإلغاء، ويرفض دورة حياة غير متسقة أو شهادة ناقصة/مغايرة قبل تحويلها إلى `enforcement` بمستوى `vm` | اختبارات في `runner-vm.test.ts`: رفض بلا خلفية أو بقدرة غير متاحة دون تنفيذ، قبول شهادة صحيحة، إسقاط شهادة مشتركة أو مغايرة، مهلة تُلغي الإشارة وتطلب القتل، وإلغاء السائل |
+| `src/runner/vm/firecracker.ts` | هيكل خلفية Firecracker الصادق: يفحص تثبيت صورة الضيف ثم `/dev/kvm`، ولا يعلن Availability أبداً ما دام مسار التنفيذ غير منفّذ؛ `execute` يرفض دائماً ويعيد دورة حياة `queued → refused` بلا شهادة. لا حاوية تُقدَّم كأنها VM | اختبارات في `runner-vm.test.ts`: رفض صورة غير مثبّتة، ورفض غياب KVM، ورفض حتى مع وجوده لأن التنفيذ غير منفّذ، وعدم إنتاج شهادة |
+| `src/runner/vm/main.ts` | نقطة تشغيل runner VM على مضيف KVM: يقرأ رمزاً وصورة ضيف مثبّتة، ويرفض الإقلاع قبل الاستماع إن كانت الصورة ناقصة أو الخلفية غير متاحة، ثم يقدّم نفس سطح `/v1/execute` المصادَق عبر `http.ts` | اختبارات في `runner-vm.test.ts`: رفض الإقلاع بصورة ناقصة، وبلا KVM، وحتى مع KVM لأن التنفيذ غير منفّذ |
 | `src/runner/main.ts` | نقطة تشغيل الـrunner الإنتاجية: HTTP مصادَق فوق المنفّذ المعزول خلف موجّه الطبقات، جدول أوامر من ملف، أسرار `RUNNER_SECRET_*`، `RUNNER_CGROUP_PARENT`، `RUNNER_EGRESS`، `RUNNER_VM_URL`؛ **يرفض البدء** إن غاب العزل (لا تراجع صامت إلى التنفيذ على المضيف)، وفي الإنتاج (`NODE_ENV=production` أو `RUNNER_PRODUCTION=1`) يرفض البدء بلا تفويض cgroup صالح أو بلا ملف seccomp، و`RUNNER_ALLOW_UNISOLATED` مرفوض فيه | ٤ اختبارات + ٣ في `runner-tiered.test.ts` + `scripts/prod-smoke.mjs` على `dist/` في CI |
 | `src/runner/http.ts` | واجهة runner عبر HTTP: رمز خاص منفصل، سقف جسم، رفض غير المصادَق قبل أي تنفيذ | يُختبر عبر اختبار شامل (٢) من مستوى التحكّم إلى عملية حقيقية |
 | `src/index.ts` | واجهة الحزمة العامة | يُستهلك من `server.ts` ومن الاختبارات |
@@ -124,6 +129,12 @@ discovered ──source-identified──▶ scanning ──scan──▶ accepte
 يُضبط `RUNNER_VM_URL` لمضيف VM ([`INFRA_REQUIREMENTS.md`](INFRA_REQUIREMENTS.md))، وكل نتيجة تحمل `enforcement`
 يقارنها موجّه الطبقات — ومستوى التحكّم في الإنتاج (`requireEnforcement`) — بالمطلوب قبل `verified`.
 
+**حدّ VM منفّذ كعقد، وإثباته BLOCKED:** `runner/vm/` يعرّف الآن طلب/نتيجة VM ودورة عمل صريحة وصورة ضيف مثبّتة
+وشهادة تُتحقّق حقلاً حقلاً، وواجهة `VMBackend`، وهيكل Firecracker يرفض عند غياب `/dev/kvm` أو قبل تنفيذ مسار
+التنفيذ. لكن **العزل الحقيقي بـVM غير مُثبت**: لا مضيف KVM في CI، ولا مسار تنفيذ Firecracker في هذا المستودع،
+و`scripts/vm-probe.mjs` يُظهر `BLOCKED` ويفشل لو ادّعت الخلفية Availability. لذلك تبقى `critical` مرفوضة،
+ولا تُكتب `verified` لأي أداة `critical` حتى يُشغَّل الإثبات على مضيف KVM ([`INFRA_REQUIREMENTS.md`](INFRA_REQUIREMENTS.md)).
+
 ## ٧. التنسيق
 
 `plan(task)` يبني خطوات بقدرات؛ لكل خطوة يختار أداة `available` تعلن العقد، ثم بدائل مرتّبة. `run(plan)`:
@@ -144,6 +155,7 @@ discovered ──source-identified──▶ scanning ──scan──▶ accepte
 | التهديد | الضابط الحالي | ما لم يُختبر |
 | --- | --- | --- |
 | هروب من العزل | ملف عزل مشتق + `runner/sandbox.ts` (bubblewrap: نطاقات pid/net/ipc/uts/user/mount منفصلة، جذر للقراءة فقط) + seccomp مخصّص + cgroup لكل تشغيل + سقوف runner + شهادة `enforcement` يتحقّق منها موجّه الطبقات | يشارك نواة المضيف (لا حدّ نواة منفصل). أدوات `critical` تُرفض حتى يُضبط runner VM (بنية خارجية، `INFRA_REQUIREMENTS.md`) |
+| ادّعاء عزل VM بلا نواة منفصلة | `runner/vm/contracts.ts` و`attestation.ts` يرفضان أي شهادة ليست `level: vm` مع KVM ونسخة عابرة مُدمَّرة وصورة مطابقة؛ `backend.ts` يرفض بلا خلفية أو بقدرة غير متاحة؛ `firecracker.ts` لا يعلن Availability بلا تنفيذ حقيقي | **الإثبات الحقيقي BLOCKED**: لا مضيف KVM في CI ولا مسار Firecracker منفّذ؛ `critical` مرفوضة، و`vm:probe` يفشل إن ادُّعيت Availability بلا إثبات |
 | خروج شبكي غير مصرّح | نطاق شبكة فارغ دائماً؛ الخروج الوحيد وكيل CONNECT في الـrunner بقائمة سماح حرفية ورفض العناوين غير العامة وسجلّ قرارات | HTTP غير المشفّر غير مدعوم عمداً؛ لا فحص لمحتوى TLS |
 | رفع صلاحيات | رفض `privileged` إلى critical + موافقة بشرية | لم يُختبر على مضيف فعلي |
 | حقن أوامر عبر البيان | الأوامر تُبنى من حقول مُتحقَّق منها، لا من نصّ حرّ؛ **fuzzing خصائصي ببذرة ثابتة** (`tests/fuzz-manifest.test.ts`، بلا تبعية جديدة) على `manifestProblems`/`validateManifest` و`classifyRisk`/`isolationProfile` و`enforcementGaps` و`parseAllowlist` و`validateRunnerCommand`: لا استثناء غير متوقّع، كل حقل ناقص أو زائد أو بنوع خاطئ يُرفض، الملف لا يتجاوز سقف طبقته ولا يمنح شبكة بلا قائمة ولا أسراراً لـ`critical`، ولا شهادة دون متطلّب الطبقة تمرّ. ٤٠٠ حالة لكل خاصية في كل تشغيل، و٢٠٠٠٠ ببذرة ثابتة + ٥٠٠٠ ببذرة `GITHUB_RUN_ID` في خطوة CI مستقلّة؛ البذرة تُطبع عند الفشل (`FUZZ_SEED`/`FUZZ_RUNS`) | fuzzing عشوائي موجَّه بالتغطية (coverage-guided) غير مُشغَّل؛ صيغة البصمة لكل نوع يفرضها المحوّل لا البيان (العقد المثبّت يقبل ≥١٢ حرفاً) |
@@ -165,8 +177,9 @@ discovered ──source-identified──▶ scanning ──scan──▶ accepte
 
 1. ~~تنفيذ runner معزول فعلي~~ — منفّذ: `runner/sandbox.ts` + `runner/main.ts` (2026-12-11)، ثم seccomp مخصّص
    وcgroups v2 ووكيل خروج بقائمة سماح ومتطلبات الطبقات (2026-12-11)، ثم `io.max` وحدّ `RLIMIT_DATA` المقيس
-   ووظيفة CI على Node 26.15.0 (2026-12-11). يبقى: مضيف runner VM لأدوات `critical`
-   — بنية خارجية موصوفة في [`INFRA_REQUIREMENTS.md`](INFRA_REQUIREMENTS.md)؛ حتى ذلك الحين تُرفض.
+   ووظيفة CI على Node 26.15.0 (2026-12-11). ثم عقد VM ودورة عمله وشهادته وهيكل Firecracker الرافض (2026-12-12).
+   يبقى: تنفيذ Firecracker الفعلي على مضيف KVM وإثبات العزل الحقيقي — **BLOCKED** حتى يتوفّر المضيف،
+   وبنية خارجية موصوفة في [`INFRA_REQUIREMENTS.md`](INFRA_REQUIREMENTS.md)؛ حتى ذلك الحين تُرفض `critical`.
 2. فحص SCA/ترخيص حقيقي يُنتج `ScanReport` موقّعاً، بمصدر مُعلَن في `evidenceIssuers`. منفّذ جزئياً (2026-12-11):
    تبعيات مستوى التحكّم نفسه تُفحص في CI (npm audit + تواقيع + OSV + بوابة تراخيص + SBOM). يبقى: ماسح للأدوات
    المستوعَبة يوقّع تقريره بمفتاح مُعلَن.

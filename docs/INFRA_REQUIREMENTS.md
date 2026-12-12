@@ -69,19 +69,27 @@ A `critical` tool (privileged request, critical vulnerability, ...) needs a
 separate kernel. Until this exists, `critical` tools are refused with
 `critical-risk tools require a VM runner and none is configured`.
 
-What has to be provisioned:
+**Status 2026-12-12 — the contract exists, the real-isolation proof is BLOCKED.**
+`src/runner/vm/` now defines the request/response contract, job lifecycle,
+digest-pinned guest image, attestation shape and verification, the backend
+interface and a Firecracker skeleton that refuses when `/dev/kvm` is absent or
+the execution path is not implemented. `src/runner/vm/main.ts` refuses to start
+in either case. None of this proves real isolation: there is no KVM host in CI,
+no Firecracker execution path in this repository, and `scripts/vm-probe.mjs`
+therefore reports `BLOCKED` and fails if availability is ever claimed without
+evidence. The items below are requirements, not completed work.
 
-| Item | Requirement |
-| --- | --- |
-| Host | bare-metal or nested-virtualisation-capable x86_64 instances with `/dev/kvm` (e.g. AWS `*.metal`, GCP with nested virtualisation enabled) |
-| VMM | Firecracker (preferred) or Cloud Hypervisor; or gVisor (`runsc`, KVM platform) as a weaker alternative accepted only with an ADR |
-| Guest | minimal pinned kernel + rootfs image, digests recorded; one fresh microVM per run, destroyed after |
-| Runner API | the same `/v1/execute` protocol as `src/runner/http.ts` (token auth, `expectedDigest`, isolation profile, timeout), so `src/runner/client.ts` talks to it unchanged |
-| Attestation | every result must carry `enforcement: { level: "vm", seccomp: <digest>, cgroup: true, network: "none" | "egress-proxy" }`; the tier router discards any result whose attested level is below `vm` |
-| Artifact binding | the VM runner must apply the same rule as the local runner: hash the reviewed artifact, copy the verified bytes into the guest, execute only that copy |
-| Network | guest gets no NIC by default; egress through the same allowlist proxy design on the host side (vsock or tap with host firewall) |
-| Limits | vCPU and memory sized from the profile; host-side cgroup around the VMM process |
-| Secrets | injected per run over vsock or the API, never baked into images |
+| Item | Requirement | Status |
+| --- | --- | --- |
+| Host | bare-metal or nested-virtualisation-capable x86_64 instances with `/dev/kvm` (e.g. AWS `*.metal`, GCP with nested virtualisation enabled) | BLOCKED — not provisioned |
+| VMM | Firecracker (preferred) or Cloud Hypervisor; or gVisor (`runsc`, KVM platform) as a weaker alternative accepted only with an ADR | skeleton only; execution BLOCKED |
+| Guest | minimal pinned kernel + rootfs image, digests recorded; one fresh microVM per run, destroyed after | digest-pinned metadata enforced; no image built |
+| Runner API | the same `/v1/execute` protocol as `src/runner/http.ts` (token auth, `expectedDigest`, isolation profile, timeout), so `src/runner/client.ts` talks to it unchanged | contract and startup refusal implemented; no live backend |
+| Attestation | every result must carry `enforcement: { level: "vm", seccomp: <digest>, cgroup: true, network: none-or-egress-proxy }`; the tier router discards any result whose attested level is below `vm` | shape and verification implemented; no real attestation produced |
+| Artifact binding | the VM runner must apply the same rule as the local runner: hash the reviewed artifact, copy the verified bytes into the guest, execute only that copy | contract requires attested digest = reviewed = measured; execution BLOCKED |
+| Network | guest gets no NIC by default; egress through the same allowlist proxy design on the host side (vsock or tap with host firewall) | attestation refuses any decision outside the allowlist or denied; host-side proxy not implemented |
+| Limits | vCPU and memory sized from the profile; host-side cgroup around the VMM process | attestation requires seccomp and cgroup; enforcement not implemented |
+| Secrets | injected per run over vsock or the API, never baked into images | not implemented |
 
 Wiring once it exists: set `RUNNER_VM_URL` and `RUNNER_VM_TOKEN` on the
 runner. Nothing else changes; the tier router starts sending `critical`
