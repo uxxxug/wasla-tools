@@ -8,7 +8,7 @@ execute tools and does not announce success without evidence.
 ```bash
 npm ci
 npm run typecheck
-npm test          # 231 tests
+npm test          # 256 tests
 npm run check:docs
 ```
 
@@ -52,7 +52,13 @@ src/runner/egress.ts    CONNECT proxy enforcing the egress allowlist (public add
 src/runner/tiers.ts     required isolation per risk tier; attestation gap check
 src/runner/tiered.ts    routes critical tools to a VM runner or refuses
 src/runner/client.ts    HTTP client for a runner's /v1/execute
+src/runner/vm/contracts.ts    VM request/response, job lifecycle, pinned guest image, attestation shape
+src/runner/vm/attestation.ts  verifies a VM attestation against the request and pinned image
+src/runner/vm/backend.ts      VMBackend interface and the fail-closed VM executor
+src/runner/vm/firecracker.ts  Firecracker skeleton: refuses without /dev/kvm or an implementation
+src/runner/vm/main.ts         VM runner entry point; refuses to start without a usable backend
 scripts/prod-smoke.mjs  production-like smoke of the built runner (CI)
+scripts/vm-probe.mjs    CI probe: VM isolation BLOCKED without a KVM-backed execution path
 scripts/check-docs.mjs  doc gate: every module documented, every doc linked
 schemas/                tool-manifest/tool-record v1, vendored from Core with PIN.json
 ```
@@ -69,12 +75,13 @@ sandbox.
 
 ## Status
 
-Prototype (231 tests, typecheck + build clean). Not deployed, no real scan
+Prototype (256 tests, typecheck + build clean). Not deployed, no real scan
 performed. The bubblewrap runner enforces namespaces, a custom seccomp profile,
 per-run cgroup v2 limits and an egress allowlist proxy, all exercised in CI on
-ubuntu-24.04 (Node 22, plus a separate Node 26.15.0 job) and a production-mode smoke of the built runner. No VM runner
-exists, so `critical` tools are refused (`docs/INFRA_REQUIREMENTS.md`). See
-`docs/TOOL_PLANE.md` §8 for the untested list.
+ubuntu-24.04 (Node 22, plus a separate Node 26.15.0 job) and a production-mode smoke of the built runner. A VM
+contract, attestation verification, job lifecycle and Firecracker skeleton exist, but the real-isolation proof is
+**BLOCKED**: there is no KVM host and no Firecracker execution path, so `scripts/vm-probe.mjs` reports BLOCKED and
+`critical` tools are still refused (`docs/INFRA_REQUIREMENTS.md`). See `docs/TOOL_PLANE.md` §8 for the untested list.
 
 ## Core identity
 

@@ -110,6 +110,34 @@ jobs:
       - name: Documentation gate
         run: npm run check:docs
 
+  # The VM contract and refusal paths are exercised on a host WITHOUT KVM, so
+  # they run everywhere. The probe must report BLOCKED: the Firecracker backend
+  # has no execution path, and no real microVM can boot here, so claiming
+  # available (or VERIFIED) would be an unevidenced isolation claim. The real
+  # microVM proof stays BLOCKED until a KVM host runs it.
+  vm-contract:
+    name: vm contract and refusal (no KVM host)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Install from the lockfile
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: VM contract, attestation, lifecycle, timeout, kill switch and refusal tests
+        run: npm run test:vm
+      - name: Build
+        run: npm run build
+      - name: Real-isolation proof is BLOCKED (no KVM host)
+        run: npm run vm:probe
+
   # The runtime the platform standardises on next. A separate job (not a
   # matrix over `verify`) so the required check keeps its exact name; it is
   # not `needs:`-gated, so it always runs and reports on its own.
