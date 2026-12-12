@@ -37,7 +37,10 @@ guest in about 1.3 s once the device is opened to the runner user.
    `destroyed: true`.
 4. **Attestation is checked by the host, not trusted from the guest**: pinned digests
    re-hashed for every run; the VMM's seccomp observed on every thread from
-   `/proc/<pid>/task/*/status`; host cgroup v2 limits (memory = guest + 256 MiB
+   `/proc/<pid>/task/*/status`; inside the guest the tool runs in its own cgroup v2
+   leaf (`memory.max` = guest memory − 96 MiB, no swap, `memory.oom.group`, `pids.max`)
+   with the agent outside it, so an overrun is OOM-killed and reported instead of
+   livelocking the guest; the limits are read back and checked; host cgroup v2 limits (memory = guest + 256 MiB
    overhead, pids, cpu) written and read back; the guest's boot id must differ from
    the host's, the guest's CPU count and MemTotal must match the configured VM.
 5. **Egress** only for `egress-allowlist` tools: a guest relay on `127.0.0.1:3128`
@@ -49,10 +52,14 @@ guest in about 1.3 s once the device is opened to the runner user.
 
 ## Residual risks (accepted, tracked in `docs/RISK_REGISTER.md`)
 
-- **No jailer.** Firecracker's `jailer` (chroot, separate uid, namespaces around the
-  VMM) is not used: it needs root to set up. The VMM runs as the runner user inside a
-  per-run cgroup with seccomp. A VMM escape would land as the runner user on the host.
-  Production hosts should add the jailer (needs a root helper) — owner decision.
+- **No root jailer.** Firecracker's `jailer` (chroot + dedicated uid) needs a root
+  helper and is not used. Instead the VMM is launched through a rootless bwrap jail:
+  new user, mount, PID, network, IPC, UTS and cgroup namespaces, all capabilities
+  dropped, an empty root holding only the pinned assets (read-only), the run's work
+  directory and `/dev/kvm`. The host observes the VMM's namespaces on every run and
+  fails it if the jail is missing or shares any; production refuses to run without
+  it. A VMM escape lands as the runner's uid inside that jail. Adding the root jailer
+  (dedicated uid) remains an owner decision.
 - **CI host is a hosted runner**: KVM on GitHub-hosted runners is a property of the
   hosted image, not a contract. The CI job fails (not skips) if it disappears.
 - **Guest kernel and base rootfs come from Firecracker's CI bucket**, pinned by digest

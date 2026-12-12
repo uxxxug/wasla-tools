@@ -18,6 +18,20 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
   surfacing three test-side issues (kernel release string `6.1.188+`, default 5 s test
   timeout, read-only copy in the tamper test) that were fixed
   ([run 49002360961](https://github.com/uxxxug/wasla-tools/actions/runs/49002360961)).
+- Memory containment failed on real KVM
+  ([run 49002977552](https://github.com/uxxxug/wasla-tools/actions/runs/49002977552),
+  job `vm isolation`): 400 MiB in a 256 MiB guest hit the 60 s deadline. Cause: no
+  swap and the tool sharing the guest's root cgroup with the agent, so the guest
+  livelocked evicting squashfs-backed pages; the guest's own deadline never fired. Fix:
+  tool in an in-guest cgroup v2 leaf with `memory.max` below guest RAM, limits read
+  back and attested; the OOM kill now stops the tool in ~2 s
+  ([run 49041185696](https://github.com/uxxxug/wasla-tools/actions/runs/49041185696)).
+- Added real-KVM tests: CPU overrun, fork bomb, hostile tool (devices, cgroup limits,
+  agent, root, vsock, network, mounts, environment), VMM crash (SIGSEGV, SIGKILL); and
+  no-KVM tests that drive the real post-run path with a stand-in VMM (replayed,
+  unbound, unconfined, OOM, NIC, crash, no result).
+- Review finding: the VMM ran in the host's namespaces; it now runs in a rootless
+  bwrap jail (required in production, observed per run).
 - Result: see PR #20 for the final green run and merge commit.
 
 ## 2026-12-12 — VM control-plane contract (PR #19)

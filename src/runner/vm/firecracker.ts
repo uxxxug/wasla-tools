@@ -314,6 +314,21 @@ function processGone(pid: number | undefined): boolean {
   }
 }
 
+/**
+ * Waits (bounded) until `pid` no longer exists. Behind the jail launcher the
+ * VMM is a grandchild: when the launcher exits first, the killed VMM is
+ * reparented and reaped a moment later. Never shortcuts: after `ms` the
+ * caller sees `false` and does not attest destruction.
+ */
+async function waitGone(pid: number | undefined, ms = 5_000): Promise<boolean> {
+  const until = Date.now() + ms;
+  while (!processGone(pid)) {
+    if (Date.now() > until) return false;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  return true;
+}
+
 function tail(buf: string, chunk: string, max = 16_000): string {
   const next = buf + chunk;
   return next.length > max ? next.slice(next.length - max) : next;
@@ -560,7 +575,15 @@ export function firecrackerBackend(options: FirecrackerOptions): FirecrackerBack
           parseError = (error as Error).message;
         }
       }
-      const pidGone = processGone(child.pid) && processGone(vmmPid);
+      // Make sure the VMM itself is dead (not only the launcher), then wait for it to be reaped.
+      try {
+        // Only if that pid is still our VMM (exec'd as the jailed binary with this instance id), never a reused pid.
+        const cmd = vmmPid && vmmPid !== child.pid ? readFileSync(`/proc/${vmmPid}/cmdline`, 'utf8').split('\0') : [];
+        if (cmd[0] === at.firecracker && cmd.includes(instanceId)) process.kill(vmmPid!, 'SIGKILL');
+      } catch {
+        /* already gone */
+      }
+      const pidGone = (await waitGone(child.pid)) && (await waitGone(vmmPid));
       const { usage, egress, workRemoved } = await cleanup();
       const cgroupRemoved = cgroup ? usage?.removed === true : true;
       const destroyed = pidGone && cgroupRemoved && workRemoved;
