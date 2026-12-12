@@ -2,7 +2,7 @@
 
 What the tool runner needs from the host it runs on, what this repository
 already enforces in code and CI, and what cannot be delivered without
-external infrastructure. Owner: Tools. Status as of 2026-12-11.
+external infrastructure. Owner: Tools. Status as of 2026-12-12.
 
 The rule behind every item: a runner that cannot enforce the isolation a
 tool's risk tier requires **refuses** the run. Nothing here degrades to a
@@ -19,7 +19,7 @@ Defined in `src/runner/tiers.ts`, enforced by `src/runner/sandbox.ts` and
 | low | namespace sandbox (bubblewrap) | required | required in production | none, or allowlist via proxy | yes |
 | medium | namespace sandbox | required | required | none, or allowlist via proxy | yes |
 | high | namespace sandbox, human approval, internal only | required | required | none, or allowlist via proxy; never host | yes |
-| critical | VM / microVM (separate kernel) | required | required | none, or allowlist via proxy; never host | **refused until a VM runner is configured** |
+| critical | VM / microVM (separate kernel): Firecracker on KVM | required (VMM filter) | required (around the VMM) | none, or allowlist via vsock proxy; never host | **only through a VM runner** (`RUNNER_VM_URL`); refused otherwise |
 
 ## 2. Namespace-sandbox runner host (available now)
 
@@ -63,37 +63,41 @@ proxy, put it upstream of the runner host (network policy); the runner's
 proxy stays the per-tool enforcement point. `RUNNER_EGRESS=0` disables the
 proxy, after which every `egress-allowlist` tool is refused.
 
-## 4. VM runner host for critical tools (external infrastructure — not available)
+## 4. VM runner host for critical tools
 
 A `critical` tool (privileged request, critical vulnerability, ...) needs a
-separate kernel. Until this exists, `critical` tools are refused with
+separate kernel. Without a VM runner, `critical` tools are refused with
 `critical-risk tools require a VM runner and none is configured`.
 
-**Status 2026-12-12 — the contract exists, the real-isolation proof is BLOCKED.**
-`src/runner/vm/` now defines the request/response contract, job lifecycle,
-digest-pinned guest image, attestation shape and verification, the backend
-interface and a Firecracker skeleton that refuses when `/dev/kvm` is absent or
-the execution path is not implemented. `src/runner/vm/main.ts` refuses to start
-in either case. None of this proves real isolation: there is no KVM host in CI,
-no Firecracker execution path in this repository, and `scripts/vm-probe.mjs`
-therefore reports `BLOCKED` and fails if availability is ever claimed without
-evidence. The items below are requirements, not completed work.
+**Status 2026-12-12 — implemented, and real isolation is proven in CI on a
+KVM host.** `src/runner/vm/firecracker.ts` boots one fresh Firecracker
+microVM per execution and destroys it; `src/runner/vm/main.ts` is the VM
+runner process; the CI job `vm isolation (KVM, Firecracker microVM)` runs on
+GitHub-hosted `ubuntu-24.04`, which exposes `/dev/kvm`, and boots real VMs
+for every PR (`tests/runner-firecracker.kvm.test.ts`, `npm run vm:probe` must
+say `VERIFIED`). Decision record: [ADR 0026](ADR-0026-firecracker-vm-runner.md).
+What is still external is a **production** KVM host.
 
 | Item | Requirement | Status |
 | --- | --- | --- |
-| Host | bare-metal or nested-virtualisation-capable x86_64 instances with `/dev/kvm` (e.g. AWS `*.metal`, GCP with nested virtualisation enabled) | BLOCKED — not provisioned |
-| VMM | Firecracker (preferred) or Cloud Hypervisor; or gVisor (`runsc`, KVM platform) as a weaker alternative accepted only with an ADR | skeleton only; execution BLOCKED |
-| Guest | minimal pinned kernel + rootfs image, digests recorded; one fresh microVM per run, destroyed after | digest-pinned metadata enforced; no image built |
-| Runner API | the same `/v1/execute` protocol as `src/runner/http.ts` (token auth, `expectedDigest`, isolation profile, timeout), so `src/runner/client.ts` talks to it unchanged | contract and startup refusal implemented; no live backend |
-| Attestation | every result must carry `enforcement: { level: "vm", seccomp: <digest>, cgroup: true, network: none-or-egress-proxy }`; the tier router discards any result whose attested level is below `vm` | shape and verification implemented; no real attestation produced |
-| Artifact binding | the VM runner must apply the same rule as the local runner: hash the reviewed artifact, copy the verified bytes into the guest, execute only that copy | contract requires attested digest = reviewed = measured; execution BLOCKED |
-| Network | guest gets no NIC by default; egress through the same allowlist proxy design on the host side (vsock or tap with host firewall) | attestation refuses any decision outside the allowlist or denied; host-side proxy not implemented |
-| Limits | vCPU and memory sized from the profile; host-side cgroup around the VMM process | attestation requires seccomp and cgroup; enforcement not implemented |
-| Secrets | injected per run over vsock or the API, never baked into images | not implemented |
+| Host | x86_64 with `/dev/kvm` read/write for the runner user (bare metal, or nested virtualisation: AWS `*.metal`, GCP/Azure nested-virt-capable sizes) | CI: available (GitHub-hosted). Production: **not provisioned** — owner decision |
+| KVM access | udev rule or group membership so the runner user can open `/dev/kvm` (CI: `KERNEL=="kvm", GROUP="kvm", MODE="0666"`; production: add the runner user to `kvm`, mode 0660) | done in CI |
+| VMM | Firecracker v1.18.0, sha256-pinned in `guest/IMAGE.json`; started `--no-api` with its upstream seccomp filter compiled at build time (pinned `seccomp.bpf`) | implemented, verified per run |
+| Guest | pinned kernel 6.1.188 + Ubuntu 24.04 squashfs with WASLA init/agent, rebuilt reproducibly by `guest/build.sh` (needs `squashfs-tools`, `sudo` for unsquashfs/mksquashfs, network to the pinned URLs once); output dir becomes `RUNNER_GUEST_DIR` | implemented; CI builds twice and compares bytes |
+| Pins | `RUNNER_GUEST_IMAGE_REF`, `RUNNER_GUEST_{KERNEL,ROOTFS,VMM,SECCOMP}_DIGEST` from the deployment's secret/config store; must equal `image.json` and the files, or the runner does not start | implemented |
+| One VM per run | job on a read-only virtio disk, result on a second disk, no shared FS, no NIC, read-only root; VMM killed and its process, cgroup leaf and work dir verified gone before `destroyed: true` | implemented, tested on KVM |
+| Limits | vCPU and memory from the profile (min 128 MiB, ceilings 4 vCPU / 4096 MiB); host cgroup leaf per VMM (`RUNNER_VM_CGROUP_PARENT`, memory = guest + 256 MiB, pids = vCPUs + 32, cpu); in-guest `RLIMIT_NPROC`; optional virtio rate limiters | implemented; cgroup required in production |
+| Timeout | `timeoutMs` is the whole budget including boot (min 5000 ms); the tool gets `timeoutMs - 3000` inside the guest; host SIGKILL + `cgroup.kill` at `timeoutMs` | implemented, tested on KVM |
+| Network | none by default; `egress-allowlist` via guest relay → vsock → the host CONNECT proxy (`RUNNER_VM_EGRESS=1`), same allowlist and public-address rules as §3 | implemented, tested on KVM |
+| Attestation | `level: vm`, pinned digests, seccomp on every VMM thread, cgroup limits read back, guest boot id ≠ host boot id, guest CPUs/memory match; the tier router and control plane discard anything weaker | implemented |
+| Secrets | `critical` profiles carry no secrets (policy withholds them); the VM runner refuses any request with secrets | by design |
+| Jailer | Firecracker `jailer` (chroot, dedicated uid, namespaces around the VMM) needs a root helper; **not used**. The VMM runs as the runner user with seccomp and a cgroup | residual risk; production should add it — owner decision |
+| Hosting the VM runner | a host/VM with KVM running `node dist/runner/vm/main.js` on a private address (default `127.0.0.1:9200`), reachable only from the sandbox runner | not deployed |
 
-Wiring once it exists: set `RUNNER_VM_URL` and `RUNNER_VM_TOKEN` on the
-runner. Nothing else changes; the tier router starts sending `critical`
-tools there.
+Wiring: set `RUNNER_VM_URL` and `RUNNER_VM_TOKEN` on the sandbox runner
+(`src/runner/main.ts`). The tier router sends `critical` tools there and only
+there; consumers (Core, products) never call either runner directly — they
+call the control plane.
 
 ## 5. Control plane
 

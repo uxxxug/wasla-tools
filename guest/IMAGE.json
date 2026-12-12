@@ -15,7 +15,7 @@
     "seccompBpfSha256": "06c2f3dafafd3278fab741b76db58a8e602b4b57c5cc542a13351044d2c4d8e6"
   },
   "kernel": {
-    "release": "6.1.188",
+    "release": "6.1.188+",
     "url": "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261209-90f750c9a2cf-0/x86_64/vmlinux-6.1.188",
     "sha256": "0ed783f139dd83c27807d35bf5c3817f96cbd9724c2aa3feee998975fb8a9910"
   },

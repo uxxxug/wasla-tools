@@ -13,7 +13,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { release, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -117,7 +117,7 @@ describe('kvm prerequisites', () => {
   });
 });
 
-describe.skipIf(!ready)('firecracker microVM isolation (real KVM)', () => {
+describe.skipIf(!ready)('firecracker microVM isolation (real KVM)', { timeout: 90_000 }, () => {
   const executor = () => createVMExecutor({ backend: backendWith(), image: described!.image });
 
   it('runs a critical tool in a guest with its own kernel, and the attestation verifies', async () => {
@@ -247,6 +247,7 @@ describe.skipIf(!ready)('firecracker microVM isolation (real KVM)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'wasla-tamper-'));
     for (const f of readdirSync(GUEST_DIR)) if (f !== 'vmlinux') symlinkSync(join(GUEST_DIR, f), join(dir, f));
     copyFileSync(join(GUEST_DIR, 'vmlinux'), join(dir, 'vmlinux'));
+    chmodSync(join(dir, 'vmlinux'), 0o644);
     const bytes = readFileSync(join(dir, 'vmlinux'));
     bytes[bytes.length - 1] = (bytes[bytes.length - 1] ?? 0) ^ 0xff;
     writeFileSync(join(dir, 'vmlinux'), bytes);
