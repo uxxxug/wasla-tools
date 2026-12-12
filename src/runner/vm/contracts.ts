@@ -37,6 +37,8 @@ export interface GuestImage {
   rootfsDigest: string;
   /** Digest of the Firecracker binary itself, so the VMM is pinned too. */
   vmmDigest: string;
+  /** Digest of the compiled seccomp program the VMM is started with (`--seccomp-filter`). */
+  vmmSeccompDigest: string;
 }
 
 export function isSha256(value: unknown): value is string {
@@ -49,7 +51,7 @@ export function guestImageProblems(image: Partial<GuestImage> | undefined): stri
   const problems: string[] = [];
   if (image.backend !== 'firecracker') problems.push('guest image backend must be firecracker');
   if (typeof image.imageRef !== 'string' || image.imageRef.trim() === '') problems.push('guest image imageRef is required');
-  for (const field of ['kernelDigest', 'rootfsDigest', 'vmmDigest'] as const) {
+  for (const field of ['kernelDigest', 'rootfsDigest', 'vmmDigest', 'vmmSeccompDigest'] as const) {
     if (!isSha256(image[field])) problems.push(`guest image ${field} must be sha256:<64 hex>`);
   }
   return problems;
@@ -220,6 +222,25 @@ export interface VMAttestation {
     mode: 'none' | 'allowlist';
     allowlist: string[];
     decisions: VMEgressDecision[];
+  };
+  /**
+   * The kernel the job actually ran on, measured inside the guest, next to
+   * the host's. A namespace sandbox shares the host kernel and therefore its
+   * boot id; a microVM boots its own kernel and gets a fresh one.
+   */
+  kernel: {
+    guestRelease: string;
+    guestVersion: string;
+    guestBootId: string;
+    hostRelease: string;
+    hostBootId: string;
+  };
+  /** What the VM was given (configured) and what the guest saw (measured). */
+  resources: {
+    vcpus: number;
+    memoryMib: number;
+    guestCpus: number;
+    guestMemTotalKb: number;
   };
   startedAt: string;
   endedAt: string;

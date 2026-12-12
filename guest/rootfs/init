@@ -1,0 +1,10 @@
+#!/bin/sh
+# WASLA guest init (PID 1 inside the microVM). Baked into the pinned rootfs;
+# its bytes are covered by the rootfs digest in guest/IMAGE.json.
+# Mounts the kernel filesystems and hands over to the agent. If the agent
+# exits for any reason, PID 1 exits, the kernel panics and (panic=-1,
+# reboot=k) the VMM stops: a guest without its agent cannot keep running.
+mount -t proc -o nosuid,nodev,noexec proc /proc
+mount -t sysfs -o nosuid,nodev,noexec sysfs /sys
+mount -t devtmpfs -o nosuid,noexec devtmpfs /dev 2>/dev/null || true
+exec /usr/bin/python3 -I -S /opt/wasla/agent.py

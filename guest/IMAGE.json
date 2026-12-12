@@ -1,0 +1,45 @@
+{
+  "schema": "wasla.guest-image/v1",
+  "backend": "firecracker",
+  "arch": "x86_64",
+  "firecracker": {
+    "version": "v1.18.0",
+    "url": "https://github.com/firecracker-microvm/firecracker/releases/download/v1.18.0/firecracker-v1.18.0-x86_64.tgz",
+    "tgzSha256": "1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd",
+    "binary": "release-v1.18.0-x86_64/firecracker-v1.18.0-x86_64",
+    "binarySha256": "b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba",
+    "seccompJson": "release-v1.18.0-x86_64/seccomp-filter-v1.18.0-x86_64.json",
+    "seccompJsonSha256": "e165d4a31f03c7e8398622fe11078f506f7e0191b7f9272c2d583274f3f51656",
+    "seccompiler": "release-v1.18.0-x86_64/seccompiler-bin-v1.18.0-x86_64",
+    "seccompilerSha256": "7207deeb05deb8d7b2c77398f87be77170736a6e8e265b06326859106115f031",
+    "seccompBpfSha256": "06c2f3dafafd3278fab741b76db58a8e602b4b57c5cc542a13351044d2c4d8e6"
+  },
+  "kernel": {
+    "release": "6.1.188",
+    "url": "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261209-90f750c9a2cf-0/x86_64/vmlinux-6.1.188",
+    "sha256": "0ed783f139dd83c27807d35bf5c3817f96cbd9724c2aa3feee998975fb8a9910"
+  },
+  "baseRootfs": {
+    "name": "ubuntu-24.04 (Firecracker CI)",
+    "url": "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261209-90f750c9a2cf-0/x86_64/ubuntu-24.04.squashfs",
+    "sha256": "171d30d8d88e51674f5923cd98855b64b7d89225127821699c863e08fc91e01e"
+  },
+  "rootfs": {
+    "builder": "mksquashfs 4.6.1 (ubuntu-24.04 runner), see guest/build.sh",
+    "sha256": "PENDING",
+    "files": {
+      "init": "ff8a6ade501d3de384d184ec6c99cd6cb0d8095f8405102e28882d9336d065cf",
+      "agent": "bed87e87c737584434e4bfcaffce0b32dcdd6e26c7370d3eecd322f9417f2b42"
+    },
+    "paths": {
+      "init": "/opt/wasla/init",
+      "agent": "/opt/wasla/agent.py"
+    }
+  },
+  "bootArgs": "console=ttyS0 reboot=k panic=-1 pci=off ro root=/dev/vda rootfstype=squashfs init=/opt/wasla/init quiet loglevel=1 i8042.noaux i8042.nomux i8042.dumbkbd",
+  "interpreters": [
+    "/usr/bin/python3",
+    "/bin/sh",
+    "/bin/bash"
+  ]
+}

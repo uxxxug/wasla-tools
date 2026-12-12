@@ -110,15 +110,15 @@ jobs:
       - name: Documentation gate
         run: npm run check:docs
 
-  # The VM contract and refusal paths are exercised on a host WITHOUT KVM, so
-  # they run everywhere. The probe must report BLOCKED: the Firecracker backend
-  # has no execution path, and no real microVM can boot here, so claiming
-  # available (or VERIFIED) would be an unevidenced isolation claim. The real
-  # microVM proof stays BLOCKED until a KVM host runs it.
+  # The VM contract and refusal paths on a host WITHOUT a usable KVM device
+  # (RUNNER_KVM_PATH points at nothing). The probe must report BLOCKED: with
+  # no KVM a critical tool must be refused, never run in a weaker boundary.
   vm-contract:
     name: vm contract and refusal (no KVM host)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      RUNNER_KVM_PATH: /dev/kvm-absent-on-purpose
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -131,12 +131,91 @@ jobs:
         run: npm ci
       - name: Typecheck
         run: npm run typecheck
-      - name: VM contract, attestation, lifecycle, timeout, kill switch and refusal tests
+      - name: VM contract, attestation, protocol, asset-pinning and refusal tests
         run: npm run test:vm
       - name: Build
         run: npm run build
-      - name: Real-isolation proof is BLOCKED (no KVM host)
-        run: npm run vm:probe
+      - name: Without KVM the probe reports BLOCKED (critical tools refused)
+        run: |
+          npm run --silent vm:probe | tee "$RUNNER_TEMP/probe.json"
+          node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if (r.status!=="BLOCKED"||r.reason!=="kvm-unavailable") { console.error("expected BLOCKED/kvm-unavailable"); process.exit(1) }' "$RUNNER_TEMP/probe.json"
+
+  # Real isolation: GitHub-hosted ubuntu-24.04 runners expose /dev/kvm
+  # (owned by root:kvm). This job opens it to the runner user, builds the
+  # pinned guest twice (the rootfs must be bit-for-bit reproducible and equal
+  # the digest pinned in guest/IMAGE.json), boots real Firecracker microVMs
+  # and runs the KVM test suite with WASLA_REQUIRE_KVM=1, so a missing KVM
+  # device or guest fails the job instead of skipping it. The probe must
+  # report VERIFIED from a real boot whose attestation passed the gate.
+  vm-isolation:
+    name: vm isolation (KVM, Firecracker microVM)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+      - name: KVM device is present and usable by the runner user
+        run: |
+          test -c /dev/kvm
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-wasla-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+          test -r /dev/kvm -a -w /dev/kvm
+          grep -Ec '(vmx|svm)' /proc/cpuinfo
+          uname -r
+      - name: Install squashfs-tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q squashfs-tools
+          mksquashfs -version | head -1
+      - name: Delegate a cgroup v2 subtree to the runner user
+        run: |
+          test -f /sys/fs/cgroup/cgroup.controllers
+          sudo mkdir -p /sys/fs/cgroup/wasla/runner /sys/fs/cgroup/wasla/runs
+          echo "+memory +pids +cpu +io" | sudo tee /sys/fs/cgroup/wasla/cgroup.subtree_control
+          sudo chown -R "$(id -u):$(id -g)" /sys/fs/cgroup/wasla
+          echo "+memory +pids +cpu" > /sys/fs/cgroup/wasla/runs/cgroup.subtree_control
+      - name: Build the pinned guest (every input and output digest-checked)
+        env:
+          WASLA_GUEST_CACHE: ${{ runner.temp }}/guest-cache
+        run: guest/build.sh "$RUNNER_TEMP/guest"
+      - name: The guest rootfs rebuild is reproducible
+        env:
+          WASLA_GUEST_CACHE: ${{ runner.temp }}/guest-cache
+        run: |
+          guest/build.sh "$RUNNER_TEMP/guest-again"
+          for f in firecracker seccomp.bpf vmlinux rootfs.squashfs image.json; do
+            cmp "$RUNNER_TEMP/guest/$f" "$RUNNER_TEMP/guest-again/$f"
+          done
+          rm -rf "$RUNNER_TEMP/guest-again" "$RUNNER_TEMP/guest-cache"
+          cat "$RUNNER_TEMP/guest/image.json"
+      - name: Install from the lockfile
+        run: npm ci
+      - name: Real microVM isolation tests (KVM required)
+        env:
+          WASLA_REQUIRE_KVM: "1"
+          RUNNER_GUEST_DIR: ${{ runner.temp }}/guest
+          RUNNER_VM_CGROUP_PARENT: /sys/fs/cgroup/wasla/runs
+        run: |
+          echo $$ | sudo tee /sys/fs/cgroup/wasla/runner/cgroup.procs
+          npx vitest run tests/runner-firecracker.kvm.test.ts tests/runner-firecracker.test.ts tests/runner-vm.test.ts
+      - name: Build
+        run: npm run build
+      - name: Probe reports VERIFIED from a real boot
+        env:
+          WASLA_REQUIRE_KVM: "1"
+          RUNNER_GUEST_DIR: ${{ runner.temp }}/guest
+          RUNNER_VM_CGROUP_PARENT: /sys/fs/cgroup/wasla/runs
+        run: |
+          echo $$ | sudo tee /sys/fs/cgroup/wasla/runner/cgroup.procs
+          npm run --silent vm:probe | tee "$RUNNER_TEMP/probe.json"
+          node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if (r.status!=="VERIFIED") process.exit(1)' "$RUNNER_TEMP/probe.json"
 
   # The runtime the platform standardises on next. A separate job (not a
   # matrix over `verify`) so the required check keeps its exact name; it is
