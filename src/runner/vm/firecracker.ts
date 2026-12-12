@@ -50,6 +50,15 @@ export const DEFAULT_BOOT_ARGS =
   'console=ttyS0 reboot=k panic=-1 pci=off ro root=/dev/vda rootfstype=squashfs init=/opt/wasla/init quiet loglevel=1 i8042.noaux i8042.nomux i8042.dumbkbd';
 /** Smallest guest that boots the agent reliably (kernel + python3). */
 export const VM_MIN_MEMORY_MB = 128;
+/**
+ * Guest memory kept outside the tool's cgroup leaf for the guest kernel, the
+ * agent and the page cache it runs from. The tool's `memory.max` inside the
+ * guest is `memoryMb - VM_GUEST_RESERVE_MB`, so a tool that overruns is
+ * OOM-killed by the guest's memcg while the agent stays alive to report it,
+ * instead of the whole guest livelocking in reclaim (no swap) until the host
+ * deadline.
+ */
+export const VM_GUEST_RESERVE_MB = 96;
 /** Host-side cgroup headroom above guest memory for the VMM itself. */
 export const VMM_MEMORY_OVERHEAD_MB = 256;
 /** Guest CID is fixed per VM; the host is always CID 2. */
@@ -344,6 +353,7 @@ export function firecrackerBackend(options: FirecrackerOptions): FirecrackerBack
       const configPath = join(work, 'vm.json');
       const vsockPath = join(work, 'v.sock');
       const egressOn = iso.network === 'egress-allowlist';
+      const toolMemoryMb = iso.memoryMb - VM_GUEST_RESERVE_MB;
       try {
         const job: GuestJob = {
           v: 1,
@@ -358,6 +368,7 @@ export function firecrackerBackend(options: FirecrackerOptions): FirecrackerBack
           maxOutputBytes,
           tmpfsMb,
           pids: iso.pids,
+          toolMemoryMb,
           workspace: iso.filesystem === 'workspace',
           ...(egressOn ? { egress: { listenPort: GUEST_RELAY_PORT, vsockPort: VSOCK_EGRESS_PORT } } : {}),
         };
@@ -481,6 +492,15 @@ export function firecrackerBackend(options: FirecrackerOptions): FirecrackerBack
       if (!g.rootReadOnly) return fail('failed', 'guest root filesystem was not read-only');
       const nics = g.interfaces.filter((name) => name !== 'lo');
       if (nics.length > 0) return fail('failed', `guest had network interfaces ${nics.join(', ')}; vm runs get none`);
+      const limits = guest.limits;
+      if (!limits) return fail('failed', 'guest reported no tool cgroup limits; the tool was not confined');
+      if (limits.memoryMaxBytes !== toolMemoryMb * 1024 * 1024 || limits.pidsMax !== iso.pids) {
+        return fail('failed', `guest tool limits differ from the request (memory.max ${limits.memoryMaxBytes}, want ${toolMemoryMb * 1024 * 1024}; pids.max ${limits.pidsMax}, want ${iso.pids})`);
+      }
+      vmFacts.toolLimits = limits;
+      if (limits.oomKills > 0) {
+        return fail('failed', `tool stopped by the guest memory limit: oom-kill at memory.max ${toolMemoryMb} MiB (guest ${iso.memoryMb} MiB); exit ${guest.exitCode ?? `signal ${guest.signal}`}`);
+      }
       if (guest.status === 'timeout') return fail('timed-out', `tool exceeded ${request.timeoutMs - VM_BOOT_RESERVE_MS}ms inside the guest`);
       if (guest.status === 'output-limit') return fail('failed', `stdout exceeded ${maxOutputBytes} bytes`);
       if (guest.exitCode !== 0) return fail('failed', `exit ${guest.exitCode ?? `signal ${guest.signal}`}: ${(guest.stderrTail ?? '').trim().slice(0, 300) || 'no stderr'}`);

@@ -204,7 +204,7 @@ jobs:
           RUNNER_VM_CGROUP_PARENT: /sys/fs/cgroup/wasla/runs
         run: |
           echo $$ | sudo tee /sys/fs/cgroup/wasla/runner/cgroup.procs
-          npx vitest run tests/runner-firecracker.kvm.test.ts tests/runner-firecracker.test.ts tests/runner-vm.test.ts
+          npx vitest run tests/runner-firecracker.kvm.test.ts tests/runner-firecracker.test.ts tests/runner-firecracker-results.test.ts tests/runner-vm.test.ts
       - name: Build
         run: npm run build
       - name: Probe reports VERIFIED from a real boot

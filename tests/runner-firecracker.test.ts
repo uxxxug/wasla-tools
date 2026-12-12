@@ -67,7 +67,7 @@ describe('guest wire protocol', () => {
     const size = writeJobDrive(path, {
       v: 1, runId: 'r', instanceId: 'i', capability: 'c',
       artifact: { name: 'tool.py', b64: '', digest: 'sha256:x' },
-      args: [], input: { a: 1 }, timeoutMs: 1000, maxOutputBytes: 10, tmpfsMb: 8, pids: 8, workspace: false,
+      args: [], input: { a: 1 }, timeoutMs: 1000, maxOutputBytes: 10, tmpfsMb: 8, pids: 8, toolMemoryMb: 32, workspace: false,
     });
     const bytes = readFileSync(path);
     expect(size % (1024 * 1024)).toBe(0);
@@ -111,7 +111,7 @@ describe('guest wire protocol', () => {
     writeJobDrive(job, {
       v: 1, runId: 'run-py', instanceId: 'vm-py', capability: 'c',
       artifact: { name: 't', b64: '', digest: 'sha256:x' },
-      args: [], input: { text: 'مرحبا' }, timeoutMs: 1000, maxOutputBytes: 100, tmpfsMb: 8, pids: 8, workspace: false,
+      args: [], input: { text: 'مرحبا' }, timeoutMs: 1000, maxOutputBytes: 100, tmpfsMb: 8, pids: 8, toolMemoryMb: 32, workspace: false,
     });
     writeOutputDrive(out, 100);
     const script = [

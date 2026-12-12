@@ -30,6 +30,8 @@ import {
   type VMCommand,
   firecrackerBackend,
   firecrackerCapability,
+  VM_BOOT_RESERVE_MS,
+  VM_GUEST_RESERVE_MB,
 } from '../src/runner/vm/firecracker.js';
 import { vmRunnerFromEnv } from '../src/runner/vm/main.js';
 
@@ -50,7 +52,7 @@ const ready = Boolean(described && assets && CGROUP_PARENT && firecrackerCapabil
 const digestOf = (path: string): string => `sha256:${createHash('sha256').update(readFileSync(path)).digest('hex')}`;
 const hostBootId = (): string => readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
 
-const TOOLS = ['facts', 'sleep', 'mem', 'forks', 'egress'] as const;
+const TOOLS = ['facts', 'sleep', 'mem', 'forks', 'egress', 'spin', 'forkbomb', 'hostile'] as const;
 type Tool = (typeof TOOLS)[number];
 const commands: Record<string, VMCommand> = Object.fromEntries(
   TOOLS.map((t) => [`wasla-test/${t}`, { artifactPath: join(FIXTURES, `${t}.py`), interpreter: '/usr/bin/python3' }]),
@@ -94,11 +96,16 @@ type VMFacts = {
   resources: { vcpus: number; memoryMib: number; guestCpus: number; guestMemTotalKb: number };
   destroyed?: boolean;
   teardown: { processGone: boolean; cgroupRemoved: boolean; workDirRemoved: boolean };
-  cgroup: { limits: { memoryMaxBytes: number; pidsMax: number; cpuMax: string }; removed: boolean; memoryPeakBytes: number | null };
+  cgroup: { limits: { memoryMaxBytes: number; pidsMax: number; cpuMax: string }; removed: boolean; memoryPeakBytes: number | null; cpuUsageUsec: number | null };
+  toolLimits?: { memoryMaxBytes: number; memoryPeakBytes: number | null; oomEvents: number; oomKills: number; pidsMax: number; pidsLimitHits: number };
+  vmmExit?: unknown;
   vmm: { seccompThreads: { threads: number; filtered: number } | null };
   egress?: { decisions: Array<{ host: string; port: number; decision: string }> };
 };
 const vmOf = (r: ExecutorResult): VMFacts => (r.facts as { vm: VMFacts }).vm;
+const MIB = 1024 * 1024;
+const runLeaves = (): string[] => readdirSync(CGROUP_PARENT).filter((d) => d.startsWith('run-'));
+const CLEAN = { processGone: true, cgroupRemoved: true, workDirRemoved: true };
 
 const noFirecrackerFor = (instanceId: string): boolean => {
   try {
@@ -154,6 +161,8 @@ describe.skipIf(!ready)('firecracker microVM isolation (real KVM)', { timeout: 9
     expect(vm.resources).toMatchObject({ vcpus: 1, memoryMib: 256, guestCpus: 1 });
     expect(vm.resources.guestMemTotalKb).toBeLessThanOrEqual(256 * 1024);
     expect(vm.cgroup.limits).toMatchObject({ memoryMaxBytes: (256 + 256) * 1024 * 1024, pidsMax: 33, cpuMax: '100000 100000' });
+    // Inside the guest the tool ran in its own cgroup leaf with the requested limits.
+    expect(vm.toolLimits).toMatchObject({ memoryMaxBytes: (256 - VM_GUEST_RESERVE_MB) * MIB, pidsMax: 64, oomKills: 0 });
     // VMM seccomp on every thread, instance destroyed.
     expect(vm.vmm.seccompThreads!.threads).toBeGreaterThan(0);
     expect(vm.vmm.seccompThreads!.filtered).toBe(vm.vmm.seccompThreads!.threads);
@@ -187,12 +196,102 @@ describe.skipIf(!ready)('firecracker microVM isolation (real KVM)', { timeout: 9
   });
 
   it('confines memory to the VM: the guest kernel stops a tool that exceeds it', async () => {
+    // Within the limit: runs, and the limit it ran under is attested.
     const small = await executor().execute(call('mem', { mib: 32 }));
+    expect(small.detail).toBe('completed in a fresh microVM; instance destroyed');
     expect(small.ok).toBe(true);
-    const big = await executor().execute(call('mem', { mib: 400 }));
+    expect((small.output as { allocatedMib: number }).allocatedMib).toBe(32);
+    expect(vmOf(small).toolLimits).toMatchObject({ memoryMaxBytes: (256 - VM_GUEST_RESERVE_MB) * MIB, oomKills: 0 });
+
+    // Over the limit (400 MiB in a 256 MiB guest): the guest memcg OOM-kills the
+    // tool promptly, the agent survives and reports it. Neither the guest's
+    // tool deadline nor the host's VM deadline may be what stops it.
+    const timeoutMs = 40_000;
+    const t0 = Date.now();
+    const big = await executor().execute(call('mem', { mib: 400 }, { timeoutMs }));
+    const elapsed = Date.now() - t0;
     expect(big.ok).toBe(false);
-    expect(big.detail).toMatch(/^exit |signal|no result|agent error/);
-    expect(vmOf(big).teardown).toEqual({ processGone: true, cgroupRemoved: true, workDirRemoved: true });
+    expect(big.detail).toBe(`tool stopped by the guest memory limit: oom-kill at memory.max ${256 - VM_GUEST_RESERVE_MB} MiB (guest 256 MiB); exit signal 9`);
+    expect(elapsed).toBeLessThan((timeoutMs - VM_BOOT_RESERVE_MS) / 2);
+    const vm = vmOf(big);
+    expect(vm.toolLimits!.oomKills).toBeGreaterThanOrEqual(1);
+    expect(vm.toolLimits!.memoryMaxBytes).toBe((256 - VM_GUEST_RESERVE_MB) * MIB);
+    expect(vm.toolLimits!.memoryPeakBytes).toBeLessThanOrEqual((256 - VM_GUEST_RESERVE_MB) * MIB);
+    // The host never saw the VMM exceed its own cgroup (guest RAM + VMM overhead).
+    expect(vm.cgroup.memoryPeakBytes ?? 0).toBeLessThanOrEqual(vm.cgroup.limits.memoryMaxBytes);
+    expect(vm.teardown).toEqual(CLEAN);
+    expect(runLeaves()).toEqual([]);
+    expect(noFirecrackerFor(vm.instanceId)).toBe(true);
+  });
+
+  it('confines CPU: four busy workers on a 1-vCPU VM get one CPU of time, no more', async () => {
+    const seconds = 3;
+    const r = await executor().execute(call('spin', { workers: 4, seconds }, { isolation: profile({ cpus: 1 }) }));
+    expect(r.detail).toBe('completed in a fresh microVM; instance destroyed');
+    const out = r.output as { workers: number; wallS: number; childCpuS: number; cpus: number };
+    expect(out.cpus).toBe(1);
+    // Four workers spin for the same `seconds` of wall clock. With four CPUs
+    // they would burn ~4x `seconds`; sharing one vCPU they get ~1x together.
+    expect(out.wallS).toBeGreaterThanOrEqual(seconds * 0.95);
+    expect(out.childCpuS).toBeGreaterThan(seconds * 0.7);
+    expect(out.childCpuS).toBeLessThan(seconds * 1.25);
+    // Host side: the VMM (all vCPU threads) never used more than cpu.max allows.
+    const vm = vmOf(r);
+    expect(vm.cgroup.limits.cpuMax).toBe('100000 100000');
+    expect(vm.cgroup.cpuUsageUsec).not.toBeNull();
+    expect(vm.cgroup.cpuUsageUsec!).toBeLessThanOrEqual(r.durationMs * 1000 * 1.1 + 250_000);
+    expect(vm.teardown).toEqual(CLEAN);
+  });
+
+  it('survives a fork bomb: the guest pids limit holds, the agent stops it at the deadline, the VM is destroyed', async () => {
+    const timeoutMs = 10_000;
+    const t0 = Date.now();
+    const r = await executor().execute(call('forkbomb', {}, { timeoutMs, isolation: profile({ pids: 16 }) }));
+    expect(r.ok).toBe(false);
+    // The guest-side deadline fired: the agent stayed responsive under the bomb.
+    expect(r.detail).toBe(`tool exceeded ${timeoutMs - VM_BOOT_RESERVE_MS}ms inside the guest`);
+    expect(Date.now() - t0).toBeLessThan(timeoutMs);
+    const vm = vmOf(r);
+    expect(vm.toolLimits).toMatchObject({ pidsMax: 16 });
+    expect(vm.teardown).toEqual(CLEAN);
+    expect(runLeaves()).toEqual([]);
+    expect(noFirecrackerFor(vm.instanceId)).toBe(true);
+  });
+
+  it('blocks every escape the tool attempts: devices, cgroup limits, the agent, root, vsock, network, mounts; no secrets in its environment', async () => {
+    const r = await executor().execute(call('hostile', {}));
+    expect(r.detail).toBe('completed in a fresh microVM; instance destroyed');
+    const out = r.output as { attempts: Record<string, string>; uid: number; envKeys: string[] };
+    expect(out.uid).toBe(65534);
+    expect(Object.keys(out.attempts).length).toBeGreaterThanOrEqual(20);
+    const allowed = Object.entries(out.attempts).filter(([, v]) => !v.startsWith('blocked:'));
+    expect(allowed).toEqual([]);
+    expect(out.envKeys).toEqual(['HOME', 'LANG', 'PATH', 'WASLA_CAPABILITY', 'WASLA_RUN_ID']);
+    // The forged result never reached the host: the run is the genuine one.
+    expect(vmOf(r).toolLimits).toMatchObject({ memoryMaxBytes: (256 - VM_GUEST_RESERVE_MB) * MIB, pidsMax: 64 });
+  });
+
+  it('a VMM crash mid-run is a failed run, never a result, and leaves nothing behind', async () => {
+    const backend = backendWith();
+    const started = backend.execute({
+      runId: `kvm-crash-${randomUUID().slice(0, 8)}`, toolId: 'wasla-test/sleep', capability: 'test', input: {},
+      isolation: profile(), expectedDigest: digestOf(join(FIXTURES, 'sleep.py')), timeoutMs: 60_000, image: described!.image, signal: new AbortController().signal,
+    });
+    await new Promise((r) => setTimeout(r, 2_500));
+    const [instanceId] = backend.active();
+    expect(instanceId).toBeDefined();
+    const pids = execFileSync('pgrep', ['-f', '--', `firecracker.*--id ${instanceId}`], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
+    expect(pids.length).toBe(1);
+    process.kill(Number(pids[0]), 'SIGSEGV');
+    const r = await started;
+    expect(r.ok).toBe(false);
+    expect(r.attestation).toBeUndefined();
+    expect(r.detail).toMatch(/^vm produced no result: guest wrote no result \(output drive has no result header\); vmm exit SIGSEGV$/);
+    const vm = (r.facts as { vm: VMFacts }).vm;
+    expect(vm.teardown).toEqual(CLEAN);
+    expect(backend.active()).toEqual([]);
+    expect(runLeaves()).toEqual([]);
+    expect(noFirecrackerFor(vm.instanceId)).toBe(true);
   });
 
   it('caps processes inside the guest', async () => {

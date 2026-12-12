@@ -38,6 +38,8 @@ RESULT_MAGIC = b"WASLAR01"
 TOOL_UID = 65534
 TOOL_GID = 65534
 STARTED = time.time()
+CGROUP_ROOT = "/sys/fs/cgroup"
+TOOL_CGROUP = CGROUP_ROOT + "/tool"
 
 
 def read_job():
@@ -173,7 +175,73 @@ class Relay:
         upstream.close()
 
 
+def write_text(path, value):
+    with open(path, "w") as handle:
+        handle.write(value)
+
+
+def keyed(path):
+    out = {}
+    for line in (read_text(path, 8192) or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].lstrip("-").isdigit():
+            out[parts[0]] = int(parts[1])
+    return out
+
+
+def setup_tool_cgroup(memory_mb, pids):
+    """Confines the tool to a cgroup v2 leaf inside the guest.
+
+    Without it, a tool that allocates more than the guest has does not get
+    OOM-killed promptly: the guest has no swap, so the kernel keeps evicting
+    file-backed pages (python, the agent, libc, all on squashfs) and the whole
+    VM livelocks until the host deadline. With memory.max below the guest's
+    RAM, the tool's own charge hits the limit, it cannot reclaim anonymous
+    memory, and the memcg OOM killer stops it while the agent (outside the
+    leaf) keeps running and reports it. Any failure here is fatal (the run is
+    an agent error, never an unconfined run).
+    """
+    if not os.path.isdir(CGROUP_ROOT):
+        raise RuntimeError("guest kernel has no cgroup filesystem")
+    sh("mount", "-t", "cgroup2", "-o", "nosuid,nodev,noexec", "cgroup2", CGROUP_ROOT)
+    write_text(CGROUP_ROOT + "/cgroup.subtree_control", "+memory +pids")
+    os.mkdir(TOOL_CGROUP, 0o755)
+    limit = int(memory_mb) * 1024 * 1024
+    write_text(TOOL_CGROUP + "/memory.max", str(limit))
+    if os.path.exists(TOOL_CGROUP + "/memory.swap.max"):
+        write_text(TOOL_CGROUP + "/memory.swap.max", "0")
+    write_text(TOOL_CGROUP + "/memory.oom.group", "1")
+    write_text(TOOL_CGROUP + "/pids.max", str(int(pids)))
+    applied = read_text(TOOL_CGROUP + "/memory.max")
+    applied_pids = read_text(TOOL_CGROUP + "/pids.max")
+    if applied != str(limit) or applied_pids != str(int(pids)):
+        raise RuntimeError(f"guest tool cgroup limits not applied (memory.max={applied}, pids.max={applied_pids})")
+    return limit
+
+
+def tool_cgroup_report():
+    events = keyed(TOOL_CGROUP + "/memory.events")
+    pid_events = keyed(TOOL_CGROUP + "/pids.events")
+    peak = read_text(TOOL_CGROUP + "/memory.peak")
+    return {
+        "memoryMaxBytes": int(read_text(TOOL_CGROUP + "/memory.max") or -1),
+        "memoryPeakBytes": int(peak) if peak and peak.isdigit() else None,
+        "oomEvents": events.get("oom", 0),
+        "oomKills": events.get("oom_kill", 0),
+        "pidsMax": int(read_text(TOOL_CGROUP + "/pids.max") or -1),
+        "pidsLimitHits": pid_events.get("max", 0),
+    }
+
+
+def kill_tool_cgroup():
+    try:
+        write_text(TOOL_CGROUP + "/cgroup.kill", "1")
+    except OSError:
+        pass
+
+
 def kill_tool_processes():
+    kill_tool_cgroup()
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
             continue
@@ -220,8 +288,14 @@ def run(job):
         proxy = f"http://127.0.0.1:{int(job['egress']['listenPort'])}"
         env.update({"HTTPS_PROXY": proxy, "https_proxy": proxy, "HTTP_PROXY": proxy, "http_proxy": proxy, "WASLA_EGRESS_PROXY": proxy})
     pids = int(job.get("pids", 64))
+    if "toolMemoryMb" not in job:
+        raise ValueError("job has no toolMemoryMb; the tool would run without a guest memory limit")
+    setup_tool_cgroup(job["toolMemoryMb"], pids)
 
     def demote():
+        # Into the confined leaf first (as root), then drop privileges.
+        with open(TOOL_CGROUP + "/cgroup.procs", "w") as procs:
+            procs.write(str(os.getpid()))
         os.setsid()
         # The tool is the first thing the guest OOM killer takes; the agent
         # (oom_score_adj -1000) survives to report the result.
@@ -283,6 +357,7 @@ def run(job):
         thread.join(timeout=2)
     if over["limit"]:
         status = "output-limit"
+    limits = tool_cgroup_report()
     after = sha256_file(path)
     return {
         **base,
@@ -296,6 +371,7 @@ def run(job):
         "toolUid": TOOL_UID,
         "durationMs": int((time.time() - started) * 1000),
         "egress": bool(relay),
+        "limits": limits,
     }
 
 

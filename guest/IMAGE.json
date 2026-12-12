@@ -29,7 +29,7 @@
     "sha256": "2e1497982d0bc09a93870c07ceb20ad64d7d3dcaae23659344acdc91a6fc2838",
     "files": {
       "init": "ff8a6ade501d3de384d184ec6c99cd6cb0d8095f8405102e28882d9336d065cf",
-      "agent": "bed87e87c737584434e4bfcaffce0b32dcdd6e26c7370d3eecd322f9417f2b42"
+      "agent": "d55a1d2ea3790765da400d512b499f87314b0e1982d22203315008e902fcde8b"
     },
     "paths": {
       "init": "/opt/wasla/init",

@@ -31,6 +31,8 @@ export interface GuestJob {
   maxOutputBytes: number;
   tmpfsMb: number;
   pids: number;
+  /** memory.max of the tool's cgroup v2 leaf inside the guest (MiB); the agent refuses a job without it. */
+  toolMemoryMb: number;
   workspace: boolean;
   egress?: { listenPort: number; vsockPort: number };
 }
@@ -45,6 +47,16 @@ export interface GuestFacts {
   interfaces: string[];
   rootReadOnly: boolean;
   pid: number;
+}
+
+/** What the guest agent read back from the tool's cgroup leaf after the run. */
+export interface GuestToolLimits {
+  memoryMaxBytes: number;
+  memoryPeakBytes: number | null;
+  oomEvents: number;
+  oomKills: number;
+  pidsMax: number;
+  pidsLimitHits: number;
 }
 
 export type GuestStatus = 'exited' | 'timeout' | 'output-limit' | 'artifact-mismatch' | 'spawn-failed' | 'agent-error';
@@ -65,6 +77,7 @@ export interface GuestResult {
   toolUid?: number;
   durationMs?: number;
   agentMs?: number;
+  limits?: GuestToolLimits;
   detail?: string;
   error?: string;
 }
@@ -143,6 +156,22 @@ export function parseResult(bytes: Buffer): GuestResult {
       pid: int(g.pid) ?? -1,
     };
   }
+  const l = raw.limits as Record<string, unknown> | undefined;
+  let limits: GuestToolLimits | undefined;
+  if (l && typeof l === 'object') {
+    const memoryMaxBytes = int(l.memoryMaxBytes);
+    const pidsMax = int(l.pidsMax);
+    if (memoryMaxBytes !== undefined && pidsMax !== undefined) {
+      limits = {
+        memoryMaxBytes,
+        memoryPeakBytes: int(l.memoryPeakBytes) ?? null,
+        oomEvents: int(l.oomEvents) ?? 0,
+        oomKills: int(l.oomKills) ?? 0,
+        pidsMax,
+        pidsLimitHits: int(l.pidsLimitHits) ?? 0,
+      };
+    }
+  }
   const b64 = str(raw.stdoutB64);
   return {
     v: 1,
@@ -160,6 +189,7 @@ export function parseResult(bytes: Buffer): GuestResult {
     toolUid: int(raw.toolUid),
     durationMs: int(raw.durationMs),
     agentMs: int(raw.agentMs),
+    ...(limits ? { limits } : {}),
     detail: str(raw.detail),
     error: str(raw.error),
   };
