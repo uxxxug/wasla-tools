@@ -159,7 +159,8 @@ describe.skipIf(!ready)('firecracker microVM isolation (real KVM)', { timeout: 9
     expect(vm.vmm.seccompThreads!.filtered).toBe(vm.vmm.seccompThreads!.threads);
     expect(vm.teardown).toEqual({ processGone: true, cgroupRemoved: true, workDirRemoved: true });
     expect(vm.destroyed).toBe(true);
-    expect(existsSync(join(CGROUP_PARENT, vm.instanceId))).toBe(false);
+    // No per-run cgroup leaf survives (tests in this file run sequentially).
+    expect(readdirSync(CGROUP_PARENT).filter((d) => d.startsWith('run-'))).toEqual([]);
     expect(noFirecrackerFor(vm.instanceId)).toBe(true);
   });
 
