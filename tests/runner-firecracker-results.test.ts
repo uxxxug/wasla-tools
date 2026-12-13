@@ -158,7 +158,10 @@ describe('host judgement of guest results (stand-in VMM, no KVM)', () => {
     expect(r.detail).toBe('guest had network interfaces eth0; vm runs get none');
   });
 
-  it('a VMM crash or a guest that never reports is a failed run, never a success, and leaves nothing behind', async () => {
+  // Two full stand-in runs, one ending in SIGSEGV (the host's core-dump handler
+  // runs on the CI image): 2-5 s on node 26, over vitest's 5 s default. The budget
+  // is the harness's; no assertion here is about time.
+  it('a VMM crash or a guest that never reports is a failed run, never a success, and leaves nothing behind', { timeout: 20_000 }, async () => {
     const { run, backend, workRoot } = setup('crash', stash);
     const crashed = await run();
     expect(crashed.ok).toBe(false);

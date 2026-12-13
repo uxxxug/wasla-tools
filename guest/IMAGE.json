@@ -26,7 +26,7 @@
   },
   "rootfs": {
     "builder": "mksquashfs 4.6.1 (ubuntu-24.04 runner), see guest/build.sh",
-    "sha256": "0cdeb5c963123c12159824ebac023bb5bbc884544a3c95a5a18fcdd94530256a",
+    "sha256": "89cb3e7fd6eb2d47948014a37c5c96081f483b07d0e1fc5c5da5822aa519fb8a",
     "files": {
       "init": "ff8a6ade501d3de384d184ec6c99cd6cb0d8095f8405102e28882d9336d065cf",
       "agent": "d55a71d5a9493e844402300f77a9890565f0114b2b995936b51b079557e930f6"
