@@ -189,6 +189,10 @@ def keyed(path):
     return out
 
 
+# RLIMIT_NPROC sits this far above the tool cgroup's pids.max (see demote()).
+NPROC_BACKSTOP_MARGIN = 8
+
+
 def setup_tool_cgroup(memory_mb, pids):
     """Confines the tool to a cgroup v2 leaf inside the guest.
 
@@ -304,7 +308,12 @@ def run(job):
         os.setgroups([])
         os.setgid(TOOL_GID)
         os.setuid(TOOL_UID)
-        resource.setrlimit(resource.RLIMIT_NPROC, (pids, pids))
+        # pids.max on the tool's cgroup is the limit (it counts every task in the
+        # leaf whatever its uid, and its refusals are counted in pids.events and
+        # reported). RLIMIT_NPROC is checked by the kernel before the cgroup, so
+        # at the same value it would always trip first and pids.max would never
+        # be exercised; it is set just above, as a per-uid backstop.
+        resource.setrlimit(resource.RLIMIT_NPROC, (pids + NPROC_BACKSTOP_MARGIN, pids + NPROC_BACKSTOP_MARGIN))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
     max_out = int(job.get("maxOutputBytes", 1_000_000))

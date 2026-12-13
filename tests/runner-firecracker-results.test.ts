@@ -12,10 +12,10 @@
  */
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import type { IsolationProfile } from '../src/contracts.js';
 import type { GuestImage } from '../src/runner/vm/contracts.js';
 import { probeCgroupParent } from '../src/runner/cgroup.js';
@@ -180,13 +180,27 @@ describe('host judgement of guest results (stand-in VMM, no KVM)', () => {
  * process group and session, or leave the run's cgroup in a state the host
  * cannot remove. Neither may survive the run unnoticed.
  */
-const CGROUP_PARENT = process.env.RUNNER_VM_CGROUP_PARENT ?? '';
-const cgroupReady = probeCgroupParent(CGROUP_PARENT || undefined).ok;
+const DELEGATED = process.env.RUNNER_VM_CGROUP_PARENT ?? '';
 const REQUIRE_CGROUP = process.env.WASLA_REQUIRE_KVM === '1';
+// A subtree of our own, so the stuck leaf these tests create on purpose never
+// shows up in the KVM suite's "no run cgroup left behind" checks running in
+// parallel against the delegated parent itself.
+const CGROUP_PARENT = ((): string => {
+  if (!probeCgroupParent(DELEGATED || undefined).ok) return '';
+  const own = join(DELEGATED, `teardown-tests-${process.pid}`);
+  mkdirSync(own, { recursive: true });
+  return own;
+})();
+const cgroupReady = CGROUP_PARENT !== '' && probeCgroupParent(CGROUP_PARENT).ok;
 
 describe('host teardown with a run cgroup (stand-in VMM)', () => {
   it.runIf(REQUIRE_CGROUP)('has a delegated cgroup v2 parent (WASLA_REQUIRE_KVM=1)', () => {
-    expect(probeCgroupParent(CGROUP_PARENT || undefined)).toMatchObject({ ok: true });
+    expect(probeCgroupParent(DELEGATED || undefined)).toMatchObject({ ok: true });
+    expect(cgroupReady).toBe(true);
+  });
+
+  afterAll(() => {
+    if (CGROUP_PARENT && existsSync(CGROUP_PARENT)) rmdirSync(CGROUP_PARENT);
   });
 
   const stash = join(mkdtempSync(join(tmpdir(), 'wasla-stash-')), 'unused.bin');
