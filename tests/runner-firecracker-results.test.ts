@@ -11,17 +11,22 @@
  * `runner-firecracker.kvm.test.ts`.
  */
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { IsolationProfile } from '../src/contracts.js';
 import type { GuestImage } from '../src/runner/vm/contracts.js';
+import { probeCgroupParent } from '../src/runner/cgroup.js';
 import { VM_GUEST_RESERVE_MB, firecrackerBackend } from '../src/runner/vm/firecracker.js';
 
 const digestOf = (bytes: Buffer | string): string => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 
-type Mode = 'ok' | 'stale-run' | 'replay' | 'no-limits' | 'wider-limits' | 'oom' | 'crash' | 'no-result' | 'nic';
+type Mode = 'ok' | 'stale-run' | 'replay' | 'no-limits' | 'wider-limits' | 'oom' | 'crash' | 'no-result' | 'nic' | 'escape' | 'stuck-cgroup';
+
+/** Argument of the process the `escape` stand-in leaves behind, so the test can look for it. */
+const ESCAPE_MARK = `${4000 + Math.floor(Math.random() * 5000)}.${process.pid}`;
 
 /** A VMM stand-in: reads the job the backend wrote and answers per `mode`. */
 function fakeVmm(mode: Mode, stash: string): string {
@@ -36,6 +41,17 @@ const mode = ${JSON.stringify(mode)};
 const stash = ${JSON.stringify(stash)};
 if (mode === 'crash') process.kill(process.pid, 'SIGSEGV');
 if (mode === 'no-result') process.exit(0);
+// A process that leaves the VMM's process group and session and outlives the VMM.
+if (mode === 'escape') {
+  const escapee = require('node:child_process').spawn('/bin/sleep', [${JSON.stringify(ESCAPE_MARK)}], { detached: true, stdio: 'ignore' });
+  escapee.unref();
+  fs.writeFileSync(stash + '.escapee', String(escapee.pid));
+}
+// Something the host cannot tear down: a child cgroup inside the run's leaf makes rmdir fail (EBUSY).
+if (mode === 'stuck-cgroup') {
+  const rel = fs.readFileSync('/proc/self/cgroup', 'utf8').split('\\n').find((l) => l.startsWith('0::')).slice(3).trim();
+  fs.mkdirSync('/sys/fs/cgroup' + rel + '/stuck');
+}
 const mib = 1024 * 1024;
 const result = {
   v: 1, status: 'exited', runId: mode === 'stale-run' ? 'some-earlier-run' : job.runId, instanceId: job.instanceId,
@@ -64,7 +80,7 @@ function profile(overrides: Partial<IsolationProfile> = {}): IsolationProfile {
   };
 }
 
-function setup(mode: Mode, stash: string) {
+function setup(mode: Mode, stash: string, cgroupParent?: string) {
   const dir = mkdtempSync(join(tmpdir(), 'wasla-fc-results-'));
   const assets = { firecracker: join(dir, 'firecracker'), seccompFilter: join(dir, 'seccomp.bpf'), kernel: join(dir, 'vmlinux'), rootfs: join(dir, 'rootfs.squashfs') };
   writeFileSync(assets.firecracker, fakeVmm(mode, stash));
@@ -80,6 +96,7 @@ function setup(mode: Mode, stash: string) {
   const workRoot = join(dir, 'work');
   const backend = firecrackerBackend({
     image, assets, devicePresent: () => true, interpreters: ['/usr/bin/python3'], workRoot, vmmJail: false,
+    ...(cgroupParent ? { cgroupParent } : {}),
     commands: { 'acme/tool': { artifactPath: artifact, interpreter: '/usr/bin/python3' } },
   });
   const run = (runId = `run-${mode}`) => backend.execute({
@@ -152,5 +169,64 @@ describe('host judgement of guest results (stand-in VMM, no KVM)', () => {
     const silent = await setup('no-result', stash).run();
     expect(silent.ok).toBe(false);
     expect(silent.detail).toMatch(/^vm produced no result: guest wrote no result .*; vmm exit 0$/);
+  });
+});
+
+/*
+ * Teardown on the host, with the VMM in a real run cgroup (needs a delegated
+ * cgroup v2 parent, RUNNER_VM_CGROUP_PARENT; required under WASLA_REQUIRE_KVM=1,
+ * so the KVM job cannot pass these by skipping). The stand-in VMM does what a
+ * compromised or buggy VMM could: leave a process behind that escaped its
+ * process group and session, or leave the run's cgroup in a state the host
+ * cannot remove. Neither may survive the run unnoticed.
+ */
+const CGROUP_PARENT = process.env.RUNNER_VM_CGROUP_PARENT ?? '';
+const cgroupReady = probeCgroupParent(CGROUP_PARENT || undefined).ok;
+const REQUIRE_CGROUP = process.env.WASLA_REQUIRE_KVM === '1';
+
+describe('host teardown with a run cgroup (stand-in VMM)', () => {
+  it.runIf(REQUIRE_CGROUP)('has a delegated cgroup v2 parent (WASLA_REQUIRE_KVM=1)', () => {
+    expect(probeCgroupParent(CGROUP_PARENT || undefined)).toMatchObject({ ok: true });
+  });
+
+  const stash = join(mkdtempSync(join(tmpdir(), 'wasla-stash-')), 'unused.bin');
+  const leaves = (runId: string): string[] => readdirSync(CGROUP_PARENT).filter((d) => d.startsWith(`run-${runId}-`));
+  const alive = (mark: string): boolean => {
+    try {
+      return execFileSync('pgrep', ['-f', `^/bin/sleep ${mark.replace(/\./g, '\\.')}$`], { encoding: 'utf8' }).trim() !== '';
+    } catch {
+      return false; // pgrep exits 1 when nothing matches
+    }
+  };
+
+  it.runIf(cgroupReady)('a process the VMM left behind outside its process group and session is killed with the run cgroup', async () => {
+    const runId = `escape-${process.pid}`;
+    const r = await setup('escape', stash, CGROUP_PARENT).run(runId);
+    // The escapee really started (its own session, so a process-group kill misses it)...
+    const pid = Number(readFileSync(`${stash}.escapee`, 'utf8'));
+    expect(pid).toBeGreaterThan(1);
+    // ...and the run cgroup reached it anyway: it is gone once the run returns.
+    expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+    expect(teardown(r)).toEqual({ processGone: true, cgroupRemoved: true, workDirRemoved: true });
+    expect(alive(ESCAPE_MARK)).toBe(false);
+    expect(leaves(runId)).toEqual([]);
+  });
+
+  it.runIf(cgroupReady)('a run cgroup the host cannot remove fails the run: never a result, never an attestation', { timeout: 30_000 }, async () => {
+    const runId = `stuck-${process.pid}`;
+    try {
+      const r = await setup('stuck-cgroup', stash, CGROUP_PARENT).run(runId);
+      expect(r.ok).toBe(false);
+      expect(r.attestation).toBeUndefined();
+      expect(r.output).toBeUndefined();
+      expect(r.detail).toMatch(/^vm instance not fully destroyed \(process gone: true, cgroup removed: false, work dir removed: true\): .*not removed after \d+ms: EBUSY$/);
+      expect(teardown(r)).toEqual({ processGone: true, cgroupRemoved: false, workDirRemoved: true });
+    } finally {
+      for (const leaf of leaves(runId)) {
+        rmdirSync(join(CGROUP_PARENT, leaf, 'stuck'));
+        rmdirSync(join(CGROUP_PARENT, leaf));
+      }
+    }
+    expect(leaves(runId)).toEqual([]);
   });
 });

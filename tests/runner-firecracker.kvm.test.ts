@@ -255,6 +255,8 @@ describe.skipIf(!ready)('firecracker microVM isolation (real KVM)', { timeout: 9
     expect(Date.now() - t0).toBeLessThan(timeoutMs);
     const vm = vmOf(r);
     expect(vm.toolLimits).toMatchObject({ pidsMax: 16 });
+    // The guest kernel's pids controller, not luck, held the bomb: it refused forks.
+    expect(vm.toolLimits!.pidsLimitHits).toBeGreaterThanOrEqual(1);
     expect(vm.teardown).toEqual(CLEAN);
     expect(runLeaves()).toEqual([]);
     expect(noFirecrackerFor(vm.instanceId)).toBe(true);
