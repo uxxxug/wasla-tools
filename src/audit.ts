@@ -30,7 +30,8 @@
  */
 
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs';
+import * as nodeFs from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 export type AuditAction =
@@ -48,7 +49,9 @@ export type AuditAction =
   | 'kill-switch.engaged'
   | 'kill-switch.released'
   | 'kill-switch.refused'
-  | 'runner.signal-failed';
+  | 'runner.signal-failed'
+  /** Start-up or runtime recovery: a torn tail set aside, or audited changes the durable state does not contain. */
+  | 'audit.recovered';
 
 export type AuditOutcome = 'accepted' | 'refused' | 'completed' | 'failed';
 
@@ -117,24 +120,85 @@ export function chainProblem(entries: AuditEntry[]): string | null {
   return null;
 }
 
+/** The file-system calls the log makes, injectable for fault-injection tests (ENOSPC, EIO on fsync…). */
+export interface AuditFs {
+  openSync: typeof nodeFs.openSync;
+  writeSync: (fd: number, data: string | Uint8Array) => number;
+  fsyncSync: typeof nodeFs.fsyncSync;
+  ftruncateSync: typeof nodeFs.ftruncateSync;
+  fstatSync: (fd: number) => { size: number };
+  closeSync: typeof nodeFs.closeSync;
+}
+
+const REAL_FS: AuditFs = {
+  openSync: nodeFs.openSync,
+  writeSync: (fd, data) => (typeof data === 'string' ? nodeFs.writeSync(fd, data) : nodeFs.writeSync(fd, data)),
+  fsyncSync: nodeFs.fsyncSync,
+  ftruncateSync: nodeFs.ftruncateSync,
+  fstatSync: (fd) => nodeFs.fstatSync(fd),
+  closeSync: nodeFs.closeSync,
+};
+
+/** What `new AuditLog()` repaired while opening the file. */
+export interface AuditRecovery {
+  /** A final line without its newline: a write that never completed, so never acknowledged. */
+  tornTail?: { bytes: number; sha256: string; savedAs: string };
+}
+
 export interface AuditLogOptions {
   /** JSONL file; when absent the log is in memory only (development, tests). */
   file?: string;
   now?: () => Date;
+  /** Fault injection. Defaults to `node:fs`. */
+  fs?: Partial<AuditFs>;
 }
 
 export class AuditLog {
   private readonly entries: AuditEntry[] = [];
   private readonly file?: string;
   private readonly now: () => Date;
+  private readonly fs: AuditFs;
+  /** Set when a failed write could not be rolled back: the file may hold a torn line, so nothing more is appended until a restart repairs it. */
+  private broken: string | null = null;
+  /** What opening the file repaired; the server records it as an `audit.recovered` entry. */
+  readonly recovery: AuditRecovery = {};
 
   constructor(options: AuditLogOptions = {}) {
     this.file = options.file;
     this.now = options.now ?? (() => new Date());
+    this.fs = { ...REAL_FS, ...(options.fs ?? {}) };
     if (this.file && existsSync(this.file)) {
       let lines: string[];
       try {
-        lines = readFileSync(this.file, 'utf8').split('\n').filter((line) => line.length > 0);
+        let raw = readFileSync(this.file);
+        // A final line without its newline is a write that never completed:
+        // append() acknowledges an entry only after the whole line, newline
+        // included, is fsynced. Such bytes were never acknowledged, so they
+        // are moved aside (kept, not destroyed) and the file is cut back to
+        // the last complete line. Damage anywhere else still fails closed.
+        const lastNewline = raw.lastIndexOf(0x0a);
+        if (raw.length > 0 && lastNewline !== raw.length - 1) {
+          const keep = lastNewline + 1;
+          const torn = raw.subarray(keep);
+          const savedAs = `${this.file}.torn-${this.now().toISOString().replace(/[:.]/g, '-')}`;
+          const saveFd = this.fs.openSync(savedAs, 'wx', 0o600);
+          try {
+            this.fs.writeSync(saveFd, torn);
+            this.fs.fsyncSync(saveFd);
+          } finally {
+            this.fs.closeSync(saveFd);
+          }
+          const fd = this.fs.openSync(this.file, 'r+');
+          try {
+            this.fs.ftruncateSync(fd, keep);
+            this.fs.fsyncSync(fd);
+          } finally {
+            this.fs.closeSync(fd);
+          }
+          this.recovery.tornTail = { bytes: torn.length, sha256: `sha256:${createHash('sha256').update(torn).digest('hex')}`, savedAs };
+          raw = raw.subarray(0, keep);
+        }
+        lines = raw.toString('utf8').split('\n').filter((line) => line.length > 0);
       } catch (error) {
         throw new AuditError(`cannot read ${this.file}: ${(error as Error).message}`, 'AUDIT_UNREADABLE');
       }
@@ -167,22 +231,53 @@ export class AuditLog {
       prevHash: prev?.hash ?? GENESIS,
     };
     const entry: AuditEntry = { ...body, hash: entryHash(body) };
+    if (this.broken) throw new AuditError(`audit log needs recovery (restart the plane): ${this.broken}`, 'AUDIT_WRITE_FAILED');
     if (this.file) {
+      const fs = this.fs;
+      let fd: number | undefined;
+      let sizeBefore: number | undefined;
       try {
         mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
-        const fd = openSync(this.file, 'a', 0o600);
-        try {
-          writeSync(fd, `${JSON.stringify(entry)}\n`);
-          fsyncSync(fd);
-        } finally {
-          closeSync(fd);
-        }
+        fd = fs.openSync(this.file, 'a', 0o600);
+        sizeBefore = fs.fstatSync(fd).size;
+        const line = `${JSON.stringify(entry)}\n`;
+        const written = fs.writeSync(fd, line);
+        if (written !== Buffer.byteLength(line)) throw new Error(`short write: ${written} of ${Buffer.byteLength(line)} bytes (disk full?)`);
+        fs.fsyncSync(fd);
       } catch (error) {
-        throw new AuditError(`cannot append to ${this.file}: ${(error as Error).message}`, 'AUDIT_WRITE_FAILED');
+        // Roll the file back to the last acknowledged entry, so a failed
+        // append leaves neither a torn line nor an unacknowledged entry that
+        // a later append would chain onto. If even that fails, the log stops
+        // accepting entries (fail closed) until a restart repairs the tail.
+        const message = (error as Error).message;
+        if (fd !== undefined && sizeBefore !== undefined) {
+          try {
+            fs.ftruncateSync(fd, sizeBefore);
+            fs.fsyncSync(fd);
+          } catch (rollback) {
+            this.broken = `append failed (${message}) and the rollback failed (${(rollback as Error).message})`;
+          }
+        } else if (fd !== undefined) {
+          this.broken = `append failed (${message}) before the file size was known`;
+        }
+        throw new AuditError(`cannot append to ${this.file}: ${message}`, 'AUDIT_WRITE_FAILED');
+      } finally {
+        if (fd !== undefined) {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            // closing a descriptor we already gave up on
+          }
+        }
       }
     }
     this.entries.push(entry);
     return entry;
+  }
+
+  /** Null while the log accepts entries; otherwise why it stopped. */
+  get failure(): string | null {
+    return this.broken;
   }
 
   /** Entries with `seq > after`, at most `limit`. Copies: a caller cannot mutate the log. */
@@ -210,6 +305,12 @@ export class AuditLog {
       if (!problem && onDisk.length > 0 && onDisk[onDisk.length - 1]!.hash !== this.head()) problem = 'file head differs from memory head';
     }
     return { ok: problem === null, problem, length: this.entries.length, head: this.head() };
+  }
+
+  /** The entry with this sequence number (a copy), if any. */
+  at(seq: number): AuditEntry | undefined {
+    const entry = this.entries[seq - 1];
+    return entry ? (JSON.parse(JSON.stringify(entry)) as AuditEntry) : undefined;
   }
 
   /** Hash of the newest entry: the single value to anchor outside this host. */

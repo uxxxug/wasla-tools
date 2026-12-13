@@ -28,7 +28,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import type { AuditActor } from './audit.js';
+import { canonical, type AuditActor } from './audit.js';
 import type { RiskClass } from './contracts.js';
 import type { RunInitiator } from './identity.js';
 
@@ -81,19 +81,39 @@ export class KillSwitch {
     return this.current.engaged;
   }
 
-  /** Engaging an engaged switch keeps the original reason and does not bump the generation. */
-  engage(by: AuditActor, reason: string): { state: KillSwitchState; changed: boolean } {
-    if (this.current.engaged) return { state: this.state(), changed: false };
-    this.current = { engaged: true, generation: this.current.generation + 1, changedAt: this.now().toISOString(), by: { ...by }, reason };
+  /**
+   * The state an engage/release would produce, without applying it. The
+   * server writes the audit entry for exactly this state first, then calls
+   * `commit` (write-ahead): a release that cannot be audited never happens.
+   */
+  prepare(engaged: boolean, by: AuditActor, reason: string): { state: KillSwitchState; changed: boolean } {
+    if (this.current.engaged === engaged) return { state: this.state(), changed: false };
+    return {
+      state: { engaged, generation: this.current.generation + 1, changedAt: this.now().toISOString(), by: { ...by }, reason },
+      changed: true,
+    };
+  }
+
+  /** Applies a prepared state. Refuses a stale one (generation must be exactly the next). */
+  commit(next: KillSwitchState): { state: KillSwitchState; changed: boolean } {
+    if (next.generation === this.current.generation && next.engaged === this.current.engaged) return { state: this.state(), changed: false };
+    if (next.generation !== this.current.generation + 1 || next.engaged === this.current.engaged) {
+      throw new ControlError(`stale kill switch change (generation ${next.generation}, current ${this.current.generation})`, 409, 'KILL_SWITCH_STALE');
+    }
+    this.current = { ...next, ...(next.by ? { by: { ...next.by } } : {}) };
     this.onChange();
     return { state: this.state(), changed: true };
   }
 
+  /** Engaging an engaged switch keeps the original reason and does not bump the generation. */
+  engage(by: AuditActor, reason: string): { state: KillSwitchState; changed: boolean } {
+    const next = this.prepare(true, by, reason);
+    return next.changed ? this.commit(next.state) : next;
+  }
+
   release(by: AuditActor, reason: string): { state: KillSwitchState; changed: boolean } {
-    if (!this.current.engaged) return { state: this.state(), changed: false };
-    this.current = { engaged: false, generation: this.current.generation + 1, changedAt: this.now().toISOString(), by: { ...by }, reason };
-    this.onChange();
-    return { state: this.state(), changed: true };
+    const next = this.prepare(false, by, reason);
+    return next.changed ? this.commit(next.state) : next;
   }
 }
 
@@ -135,9 +155,15 @@ export interface ApprovalRecord {
 export const DEFAULT_APPROVAL_TTL_MS = 15 * 60_000;
 export const MAX_APPROVAL_TTL_MS = 24 * 60 * 60_000;
 
+/**
+ * Digest of a plan's bound inputs over the canonical encoding (keys sorted at
+ * every depth), so the digest depends on the bytes, not on key order.
+ */
 export function inputsDigestOf(inputs: unknown[]): string {
-  return `sha256:${createHash('sha256').update(JSON.stringify(inputs ?? [])).digest('hex')}`;
+  return `sha256:${createHash('sha256').update(canonical(inputs ?? [])).digest('hex')}`;
 }
+
+const DIGEST = /^sha256:[0-9a-f]{64}$/;
 
 export function partyOf(initiator: RunInitiator): ApprovalParty {
   return { principalId: initiator.principalId, identityId: initiator.identityId, sessionId: initiator.sessionId, serviceName: initiator.serviceName };
@@ -150,6 +176,14 @@ export interface ApprovalCheck {
   toolId: string;
   artifactDigest: string;
   risk: RiskClass;
+  /**
+   * Digest of the inputs the run is about to execute, recomputed by the
+   * orchestrator right before the attempt from its frozen copy. Compared with
+   * the digest the human approved; any difference refuses.
+   */
+  inputsDigest: string;
+  /** When the run started. An approval decided after the run started does not cover it. */
+  runStartedAt: string;
   initiator?: RunInitiator;
 }
 
@@ -159,6 +193,12 @@ export interface ApprovalVerdict {
   approvalId?: string;
   /** True when this check consumed a granted approval (first use by this run). */
   consumed?: boolean;
+}
+
+/** Result of `evaluate()`: a verdict plus, when the approval would be consumed, what to commit. */
+export interface ApprovalEvaluation extends ApprovalVerdict {
+  /** Present when granting needs `consume(approvalId, runId)` to be committed first. */
+  pendingConsumption?: { approvalId: string; runId: string };
 }
 
 function isRecord(value: unknown): value is ApprovalRecord {
@@ -194,13 +234,21 @@ export class ApprovalStore {
   }
 
   request(input: { planId: string; inputsDigest: string; bindings: ApprovalBinding[]; requester: RunInitiator; ttlMs?: number }): ApprovalRecord {
+    return this.commitRequest(this.prepareRequest(input));
+  }
+
+  /** Validates a request and returns the pending record it would create, without storing it (write-ahead, see `prepareDecision`). */
+  prepareRequest(input: { planId: string; inputsDigest: string; bindings: ApprovalBinding[]; requester: RunInitiator; ttlMs?: number }): ApprovalRecord {
     if (input.bindings.length === 0) throw new ControlError(`plan ${input.planId} runs no tool that requires approval`, 409, 'APPROVAL_NOT_REQUIRED');
+    if (typeof input.inputsDigest !== 'string' || !DIGEST.test(input.inputsDigest)) {
+      throw new ControlError('inputsDigest must be sha256:<64 hex>', 400, 'INVALID_INPUTS_DIGEST');
+    }
     const ttl = input.ttlMs ?? DEFAULT_APPROVAL_TTL_MS;
     if (!Number.isInteger(ttl) || ttl < 60_000 || ttl > MAX_APPROVAL_TTL_MS) {
       throw new ControlError(`ttlMs must be an integer between 60000 and ${MAX_APPROVAL_TTL_MS}`, 400, 'INVALID_APPROVAL_TTL');
     }
     const at = this.now();
-    const record: ApprovalRecord = {
+    return {
       id: `approval-${randomUUID()}`,
       planId: input.planId,
       inputsDigest: input.inputsDigest,
@@ -210,6 +258,13 @@ export class ApprovalStore {
       requestedAt: at.toISOString(),
       expiresAt: new Date(at.getTime() + ttl).toISOString(),
     };
+  }
+
+  /** Stores a record produced by `prepareRequest`. */
+  commitRequest(prepared: ApprovalRecord): ApprovalRecord {
+    if (this.records.has(prepared.id)) throw new ControlError(`approval ${prepared.id} already exists`, 409, 'APPROVAL_EXISTS');
+    if (prepared.status !== 'pending' || !isRecord(prepared)) throw new ControlError('only a pending prepared approval can be stored', 400, 'APPROVAL_STATE_INVALID');
+    const record = this.copy(prepared);
     this.records.set(record.id, record);
     this.onChange();
     return this.copy(record);
@@ -233,7 +288,12 @@ export class ApprovalStore {
     return out;
   }
 
-  decide(id: string, input: { approver: RunInitiator; decision: 'grant' | 'deny'; reason: string }): ApprovalRecord {
+  /**
+   * Validates a decision and returns the record as it would be after it,
+   * without changing anything. The server writes the audit entry for this
+   * exact record first and only then calls `commitDecision` (write-ahead).
+   */
+  prepareDecision(id: string, input: { approver: RunInitiator; decision: 'grant' | 'deny'; reason: string }): ApprovalRecord {
     const record = this.records.get(id);
     if (!record) throw new ControlError(`unknown approval ${id}`, 404, 'UNKNOWN_APPROVAL');
     this.expire(record);
@@ -246,22 +306,58 @@ export class ApprovalStore {
     if (typeof input.reason !== 'string' || input.reason.trim().length < 3 || input.reason.length > 1000) {
       throw new ControlError('reason must be 3 to 1000 characters', 400, 'INVALID_REASON');
     }
-    record.status = input.decision === 'grant' ? 'granted' : 'denied';
-    record.decidedBy = partyOf(input.approver);
-    record.decidedAt = this.now().toISOString();
-    record.reason = input.reason.trim();
+    const next = this.copy(record);
+    next.status = input.decision === 'grant' ? 'granted' : 'denied';
+    next.decidedBy = partyOf(input.approver);
+    next.decidedAt = this.now().toISOString();
+    next.reason = input.reason.trim();
+    return next;
+  }
+
+  /**
+   * Applies a decision produced by `prepareDecision`. Refuses when the record
+   * moved in between (it can only have moved if the caller awaited between
+   * the two calls), so a stale prepared decision can never overwrite a newer one.
+   */
+  commitDecision(next: ApprovalRecord): ApprovalRecord {
+    const record = this.records.get(next.id);
+    if (!record) throw new ControlError(`unknown approval ${next.id}`, 404, 'UNKNOWN_APPROVAL');
+    if (record.status !== 'pending' || (next.status !== 'granted' && next.status !== 'denied') || !next.decidedBy || !next.decidedAt) {
+      throw new ControlError(`approval ${next.id} is ${record.status}; the prepared decision is stale`, 409, 'APPROVAL_ALREADY_DECIDED');
+    }
+    record.status = next.status;
+    record.decidedBy = { ...next.decidedBy };
+    record.decidedAt = next.decidedAt;
+    if (next.reason !== undefined) record.reason = next.reason;
     this.onChange();
     return this.copy(record);
   }
 
+  decide(id: string, input: { approver: RunInitiator; decision: 'grant' | 'deny'; reason: string }): ApprovalRecord {
+    return this.commitDecision(this.prepareDecision(id, input));
+  }
+
   /**
-   * Decides whether one candidate tool of one step of one run is covered.
-   * Consumes a granted approval on first use; afterwards only the consuming
-   * run is covered.
+   * Decides whether one candidate tool of one step of one run is covered,
+   * without changing anything. A granted approval that this run would be the
+   * first to use comes back with `pendingConsumption`: the caller must commit
+   * it with `consume()` (after its audit entry is durable) before running.
+   *
+   * Covered only when every one of these holds:
+   *  - the approval is for this plan (never another plan, even with identical inputs);
+   *  - it is granted, or consumed by this same run (single use per run);
+   *  - it was decided no later than the run started (a run that began before
+   *    the human decided cannot pick the approval up mid-flight);
+   *  - this run was started by the principal who requested it;
+   *  - the inputs about to execute hash to the digest the human approved;
+   *  - it binds this tool at this step, at this artifact digest and risk tier.
    */
-  check(input: ApprovalCheck): ApprovalVerdict {
+  evaluate(input: ApprovalCheck): ApprovalEvaluation {
     if (!input.initiator) {
       return { granted: false, detail: 'no Core principal started this run; an approval can only cover a run started by its requester' };
+    }
+    if (typeof input.inputsDigest !== 'string' || !DIGEST.test(input.inputsDigest)) {
+      return { granted: false, detail: 'the run did not present a digest of the inputs it will execute' };
     }
     const reasons: string[] = [];
     for (const record of this.records.values()) {
@@ -277,8 +373,16 @@ export class ApprovalStore {
         reasons.push(`${label} is ${record.status}`);
         continue;
       }
+      if (!record.decidedAt || Date.parse(record.decidedAt) > Date.parse(input.runStartedAt)) {
+        reasons.push(`${label} was decided after run ${input.runId} started`);
+        continue;
+      }
       if (record.requestedBy.principalId !== input.initiator.principalId) {
         reasons.push(`${label} was requested by another principal`);
+        continue;
+      }
+      if (record.inputsDigest !== input.inputsDigest) {
+        reasons.push(`${label} was granted for inputs ${record.inputsDigest}, the run would execute ${input.inputsDigest}`);
         continue;
       }
       if (!binding) {
@@ -293,17 +397,33 @@ export class ApprovalStore {
         reasons.push(`${label} was granted for risk ${binding.risk}, the tool is now ${input.risk}`);
         continue;
       }
-      let consumed = false;
       if (record.status === 'granted') {
-        record.status = 'consumed';
-        record.consumedByRun = input.runId;
-        record.consumedAt = this.now().toISOString();
-        consumed = true;
-        this.onChange();
+        return { granted: true, detail: `approved by ${label}`, approvalId: record.id, consumed: true, pendingConsumption: { approvalId: record.id, runId: input.runId } };
       }
-      return { granted: true, detail: `approved by ${label}`, approvalId: record.id, consumed };
+      return { granted: true, detail: `approved by ${label}`, approvalId: record.id, consumed: false };
     }
     return { granted: false, detail: reasons.length ? `no usable approval: ${reasons.join('; ')}` : 'no approval was requested for this plan' };
+  }
+
+  /** Marks a granted approval consumed by `runId`. Refuses unless it is still granted and unexpired. */
+  consume(approvalId: string, runId: string): ApprovalRecord {
+    const record = this.records.get(approvalId);
+    if (!record) throw new ControlError(`unknown approval ${approvalId}`, 404, 'UNKNOWN_APPROVAL');
+    this.expire(record);
+    if (record.status !== 'granted') throw new ControlError(`approval ${approvalId} is ${record.status}; it cannot be consumed`, 409, 'APPROVAL_NOT_GRANTED');
+    record.status = 'consumed';
+    record.consumedByRun = runId;
+    record.consumedAt = this.now().toISOString();
+    this.onChange();
+    return this.copy(record);
+  }
+
+  /** `evaluate` and, when needed, `consume` in one step (no audit hook: library use and tests). */
+  check(input: ApprovalCheck): ApprovalVerdict {
+    const verdict = this.evaluate(input);
+    if (verdict.pendingConsumption) this.consume(verdict.pendingConsumption.approvalId, verdict.pendingConsumption.runId);
+    const { pendingConsumption: _ignored, ...rest } = verdict;
+    return rest;
   }
 
   snapshot(): ApprovalRecord[] {

@@ -49,10 +49,10 @@ import { Orchestrator, type Executor } from './orchestrator.js';
 import { isolationProfile } from './policy.js';
 import { planInstall, supportedKinds } from './adapters/index.js';
 import { manifestProblems } from './validate.js';
-import { SnapshotStore, type PlaneSnapshot } from './store.js';
+import { SnapshotStore, StoreError, type PlaneSnapshot } from './store.js';
 import { runnerClient } from './runner/client.js';
 import { correlationIdOf } from './runner/http.js';
-import { AuditLog, type AuditAction, type AuditActor, type AuditInput } from './audit.js';
+import { AuditError, AuditLog, type AuditAction, type AuditActor, type AuditEntry, type AuditFs, type AuditInput } from './audit.js';
 import { ApprovalStore, ControlError, KillSwitch, inputsDigestOf, isKillSwitchState, DEFAULT_APPROVAL_TTL_MS, MAX_APPROVAL_TTL_MS, type ApprovalStatus } from './control.js';
 import type { RiskClass, RunRecord } from './contracts.js';
 import {
@@ -134,7 +134,26 @@ export interface ServerOptions {
   approvalTtlMs?: number;
   /** Tests and embedding: executor to use instead of the HTTP runner client. */
   executor?: Executor;
+  /**
+   * Fault injection (tests only): replace the audit log's file-system calls
+   * and fail the state snapshot write, to prove what survives a full disk,
+   * a failed fsync or a crash between the audit entry and the state.
+   */
+  faults?: { auditFs?: Partial<AuditFs>; beforeSnapshotSave?: () => void };
 }
+
+/** Audited actions whose `accepted` entry describes a change to the durable state (`state.json`). */
+const STATE_CHANGING: ReadonlySet<AuditAction> = new Set<AuditAction>([
+  'tool.registered',
+  'tool.transition',
+  'evidence.posted',
+  'approval.requested',
+  'approval.granted',
+  'approval.denied',
+  'approval.consumed',
+  'kill-switch.engaged',
+  'kill-switch.released',
+]);
 
 class HttpError extends Error {
   constructor(
@@ -211,7 +230,7 @@ export function createToolPlane(options: ServerOptions) {
   }
   const nowIso = () => (options.now ?? (() => new Date()))().toISOString();
 
-  const store = options.stateDir ? new SnapshotStore(`${options.stateDir}/state.json`) : null;
+  const store = options.stateDir ? new SnapshotStore(`${options.stateDir}/state.json`, options.faults?.beforeSnapshotSave) : null;
   const snapshot = store?.load() ?? null;
 
   let persist: () => void = () => {};
@@ -226,7 +245,34 @@ export function createToolPlane(options: ServerOptions) {
   const killSwitch = new KillSwitch(persistedKill, onChange, now);
   const approvals = new ApprovalStore(snapshot?.control?.approvals ?? [], onChange, now);
   // Opened after the snapshot so a damaged audit log stops the start (AuditError).
-  const audit = new AuditLog({ ...(options.stateDir ? { file: `${options.stateDir}/audit.log` } : {}), now });
+  const audit = new AuditLog({ ...(options.stateDir ? { file: `${options.stateDir}/audit.log` } : {}), now, ...(options.faults?.auditFs ? { fs: options.faults.auditFs } : {}) });
+
+  // ------------------------------------------------------------ durability
+  //
+  // Write-ahead audit. Every change to durable state follows one order:
+  //   1. validate (prepare*/check*: throws, changes nothing);
+  //   2. append the `accepted` audit entry and fsync it — if that fails the
+  //      request is answered 503 and nothing changed;
+  //   3. apply the change in memory and write state.json, which records the
+  //      audit position it includes (`audit.seq`).
+  // So no change exists without a durable audit entry. The converse — an
+  // entry whose change never became durable (crash or failed state write
+  // between 2 and 3) — is detected on start: entries after the snapshot's
+  // `audit.seq` are recorded as not applied (`audit.recovered`), except an
+  // engaged kill switch, which is re-applied (stopping is the safe side).
+  // A failed state write at runtime leaves the plane *degraded*: every
+  // mutation, run and approval use is refused until a restart recovers.
+  //
+  // Things that already happened and cannot be refused (a run that ended, a
+  // kill switch engaged, a run cancelled) are never lost when their entry
+  // cannot be written: the entry goes to an outbox kept in state.json and
+  // flushed in order before the next entry, and the plane is degraded.
+
+  const pendingAudit: AuditInput[] = [];
+  for (const entry of snapshot?.pendingAudit ?? []) pendingAudit.push(entry as unknown as AuditInput);
+  let degraded: { reason: string; at: string } | null = null;
+
+  const nowStamp = (): string => now().toISOString();
 
   persist = () => {
     if (!store) return;
@@ -234,9 +280,132 @@ export function createToolPlane(options: ServerOptions) {
       evidence: ledger.snapshot(),
       records: registry.list(),
       control: { killSwitch: killSwitch.state(), approvals: approvals.snapshot() },
+      audit: { seq: audit.length, head: audit.head() },
+      ...(pendingAudit.length ? { pendingAudit: pendingAudit.map((entry) => JSON.parse(JSON.stringify(entry)) as Record<string, unknown>) } : {}),
     };
     store.save(state);
   };
+
+  function degrade(reason: string): void {
+    if (!degraded) degraded = { reason, at: nowStamp() };
+    process.stderr.write(`${JSON.stringify({ msg: 'tool-plane degraded: mutations, runs and approvals refused until restart', reason })}\n`);
+  }
+
+  /** Appends the outbox, oldest first. Each queued entry carries an outboxId so a replay after a crash never duplicates it. */
+  function flushPending(): void {
+    if (pendingAudit.length === 0) return;
+    while (pendingAudit.length > 0) {
+      audit.append(pendingAudit[0]!);
+      pendingAudit.shift();
+    }
+    try {
+      persist();
+    } catch (error) {
+      degrade(`state write failed after flushing the audit outbox: ${(error as Error).message}`);
+    }
+  }
+
+  const record = (input: AuditInput): AuditEntry => {
+    flushPending();
+    return audit.append(input);
+  };
+
+  /**
+   * For facts that already happened: record now, or keep in the outbox and
+   * degrade. Never silent — the caller gets `{ recorded: false }` to report.
+   */
+  function recordOrQueue(input: AuditInput): { recorded: true; seq: number } | { recorded: false; error: string } {
+    try {
+      return { recorded: true, seq: record(input).seq };
+    } catch (error) {
+      const message = (error as Error).message;
+      pendingAudit.push({ ...input, detail: { ...(input.detail ?? {}), outboxId: randomUUID(), queuedAt: nowStamp(), auditError: message } });
+      degrade(`audit entry ${input.action} for ${input.subject} could not be written (${message}); kept in the outbox`);
+      try {
+        persist();
+      } catch {
+        // the outbox stays in memory; degraded already says why
+      }
+      return { recorded: false, error: message };
+    }
+  }
+
+  function assertWritable(): void {
+    const reason = degraded?.reason ?? (audit.failure ? `audit log: ${audit.failure}` : null);
+    if (reason) throw new HttpError(`tool plane is degraded (${reason}); restart it to recover — no change is accepted meanwhile`, 503, 'PLANE_DEGRADED');
+  }
+
+  /**
+   * Write-ahead commit of one state change: the audit entry first, then the
+   * change. `apply` must not throw for a validated change; if it does, the
+   * log records that the entry's change was not applied.
+   */
+  function commit<T>(entry: AuditInput, apply: () => T): T {
+    assertWritable();
+    const written = record(entry);
+    try {
+      return apply();
+    } catch (error) {
+      if (error instanceof StoreError) {
+        degrade(`state write failed after audit entry ${written.seq} (${error.message})`);
+        throw new HttpError(`the change was audited (entry ${written.seq}) but could not be made durable; the plane is degraded and will reconcile on restart`, 503, 'STATE_NOT_DURABLE');
+      }
+      recordOrQueue({ action: 'audit.recovered', outcome: 'failed', actor: { kind: 'system' }, subject: entry.subject, detail: { kind: 'not-applied', seq: written.seq, action: entry.action, error: (error as Error).message } });
+      throw error;
+    }
+  }
+
+  // ------------------------------------------------------------- recovery
+  {
+    const mark = snapshot?.audit;
+    if (mark) {
+      if (!Number.isInteger(mark.seq) || mark.seq < 0 || mark.seq > audit.length) {
+        throw new AuditError(`state.json includes audit entries up to ${mark.seq} but the log has ${audit.length}; refusing to start on a truncated or replaced audit log`, 'AUDIT_CHAIN_BROKEN');
+      }
+      if (mark.seq > 0 && audit.at(mark.seq)?.hash !== mark.head) {
+        throw new AuditError(`audit entry ${mark.seq} is not the one state.json was written after; refusing to start on a replaced audit log`, 'AUDIT_CHAIN_BROKEN');
+      }
+    }
+    // No mark: a snapshot from before marks existed (nothing to compare), or no snapshot at all (nothing was ever durable).
+    const from = mark ? mark.seq : snapshot ? audit.length : 0;
+    const notApplied = audit.list({ after: from, limit: 1000 }).filter((entry) => entry.outcome === 'accepted' && STATE_CHANGING.has(entry.action));
+    let recovered = false;
+    if (audit.recovery.tornTail) {
+      record({ action: 'audit.recovered', outcome: 'completed', actor: { kind: 'system' }, subject: 'audit-log', detail: { kind: 'torn-tail', ...audit.recovery.tornTail } });
+      recovered = true;
+    }
+    // Outbox entries already in the log (appended, then a crash before state.json dropped them) are not appended twice.
+    const seenOutbox = new Set(audit.list({ after: 0, limit: 1000 }).map((entry) => (entry.detail as { outboxId?: unknown } | undefined)?.outboxId).filter(Boolean));
+    for (let i = pendingAudit.length - 1; i >= 0; i -= 1) {
+      if (seenOutbox.has((pendingAudit[i]!.detail as { outboxId?: unknown } | undefined)?.outboxId)) pendingAudit.splice(i, 1);
+    }
+    if (pendingAudit.length) {
+      flushPending();
+      recovered = true;
+    }
+    if (notApplied.length) {
+      record({
+        action: 'audit.recovered',
+        outcome: 'completed',
+        actor: { kind: 'system' },
+        subject: 'state',
+        detail: {
+          kind: 'not-applied',
+          reason: 'these audited changes are not in state.json (crash or failed state write between the audit entry and the state)',
+          entries: notApplied.map((entry) => ({ seq: entry.seq, action: entry.action, subject: entry.subject })),
+        },
+      });
+      const lastKill = [...notApplied].reverse().find((entry) => entry.action === 'kill-switch.engaged' || entry.action === 'kill-switch.released');
+      if (lastKill?.action === 'kill-switch.engaged' && !killSwitch.engaged) {
+        const reason = `recovered: engage audited at entry ${lastKill.seq} was not in state.json`;
+        const next = killSwitch.prepare(true, { kind: 'system' }, reason);
+        record({ action: 'kill-switch.engaged', outcome: 'accepted', actor: { kind: 'system' }, subject: 'kill-switch', detail: { reason, changed: true, generation: next.state.generation, recoveredFrom: lastKill.seq } });
+        killSwitch.commit(next.state);
+      }
+      recovered = true;
+    }
+    if (recovered || (store && !mark && snapshot)) persist();
+  }
 
   const production = options.production ?? process.env.NODE_ENV === 'production';
   if (production && !options.coreIdentity) {
@@ -256,33 +425,38 @@ export function createToolPlane(options: ServerOptions) {
   const approvalsEnabled = Boolean(options.coreIdentity) && approverRuleConfigured;
   const executor = options.executor ?? remoteExecutor(options);
 
-  const record = (input: AuditInput): void => {
-    audit.append(input);
-  };
-
   const orchestrator = new Orchestrator({
     registry,
     ledger,
     executor,
+    now,
     halted: () => (killSwitch.engaged ? (killSwitch.state().reason ?? 'engaged') : null),
     approvals: (ctx) => {
-      const verdict = approvals.check({
+      if (degraded || audit.failure) return { granted: false, detail: `tool plane is degraded (${degraded?.reason ?? audit.failure}); no approval is used` };
+      const verdict = approvals.evaluate({
         planId: ctx.plan.id,
         runId: ctx.runId,
         stepIndex: ctx.step.index,
         toolId: ctx.tool.manifest.id,
         artifactDigest: ctx.tool.manifest.source.digest,
         risk: ctx.isolation.risk,
+        inputsDigest: ctx.inputsDigest,
+        runStartedAt: ctx.runStartedAt,
         ...(ctx.initiator ? { initiator: ctx.initiator } : {}),
       });
-      if (verdict.consumed && verdict.approvalId) {
+      if (verdict.pendingConsumption) {
+        // Write-ahead: the consumption is durable in the log before the approval is marked used and before the tool runs.
+        const { approvalId, runId } = verdict.pendingConsumption;
         try {
-          record({ action: 'approval.consumed', outcome: 'accepted', actor: { kind: 'system' }, subject: verdict.approvalId, detail: { runId: ctx.runId, toolId: ctx.tool.manifest.id, step: ctx.step.index } });
-        } catch {
-          return { granted: false, detail: 'audit log unavailable; approval not used' };
+          commit(
+            { action: 'approval.consumed', outcome: 'accepted', actor: { kind: 'system' }, subject: approvalId, detail: { runId, toolId: ctx.tool.manifest.id, step: ctx.step.index, inputsDigest: ctx.inputsDigest } },
+            () => approvals.consume(approvalId, runId),
+          );
+        } catch (error) {
+          return { granted: false, detail: `approval ${approvalId} not used: ${(error as Error).message}` };
         }
       }
-      return verdict;
+      return { granted: verdict.granted, detail: verdict.detail, ...(verdict.approvalId ? { approvalId: verdict.approvalId } : {}) };
     },
     ...(production ? { requireEnforcement: { production: true } } : {}),
   });
@@ -295,11 +469,7 @@ export function createToolPlane(options: ServerOptions) {
       return { ok: true };
     } catch (error) {
       const message = (error as Error).message;
-      try {
-        record({ action: 'runner.signal-failed', outcome: 'failed', actor: { kind: 'system' }, subject: 'kill-switch', detail: { engaged, error: message } });
-      } catch {
-        // the audit failure is itself surfaced by verify() on the next read
-      }
+      recordOrQueue({ action: 'runner.signal-failed', outcome: 'failed', actor: { kind: 'system' }, subject: 'kill-switch', detail: { engaged, error: message } });
       return { ok: false, error: message };
     }
   }
@@ -416,9 +586,14 @@ export function createToolPlane(options: ServerOptions) {
     return reason.trim();
   }
 
-  function finishAudit(run: RunRecord): void {
-    try {
-      record({
+  /**
+   * Records the end of a run. A run that ended cannot be un-run, so a failed
+   * append is not swallowed: the entry goes to the outbox (persisted with the
+   * state, flushed before the next entry), the plane is degraded, and the
+   * caller reports `audit.recorded: false`.
+   */
+  function finishAudit(run: RunRecord): { recorded: boolean; error?: string } {
+    const outcome = recordOrQueue({
         action: 'run.finished',
         outcome: run.status === 'verified' ? 'completed' : run.status === 'cancelled' ? 'refused' : 'failed',
         actor: run.initiator ? actorOf('admin', run.initiator) : { kind: 'admin-token' },
@@ -432,9 +607,7 @@ export function createToolPlane(options: ServerOptions) {
           ...(run.cancellation ? { cancellation: { ...run.cancellation } } : {}),
         },
       });
-    } catch (error) {
-      process.stderr.write(`${JSON.stringify({ msg: 'audit append failed for run.finished', runId: run.id, error: (error as Error).message })}\n`);
-    }
+    return outcome.recorded ? { recorded: true } : { recorded: false, error: outcome.error };
   }
 
   const RISKS: RiskClass[] = ['low', 'medium', 'high', 'critical'];
@@ -466,6 +639,7 @@ export function createToolPlane(options: ServerOptions) {
       else if (production && !(risk === 'critical' ? tier.boundary === 'vm' : tier.boundary === 'namespace-sandbox' || tier.boundary === 'vm')) {
         reasons.push(`${risk} requires ${REQUIRED_BOUNDARY[risk]} in production; runner provides ${tier.boundary ?? 'nothing'}`);
       }
+      if (degraded || audit.failure) reasons.push(`tool plane degraded: ${degraded?.reason ?? audit.failure}`);
       if (alwaysApproval && !approvalsEnabled) reasons.push('human approval required and approvals are not enabled (needs a Core verifier and an approver rule)');
       tiers[risk] = {
         executable: reasons.length === 0,
@@ -481,7 +655,8 @@ export function createToolPlane(options: ServerOptions) {
       identity: { coreSession: Boolean(options.coreIdentity), coreToolPermissions: Boolean(options.toolAccess), organizationId: options.organizationId ?? null },
       approvals: { enabled: approvalsEnabled, defaultTtlMs: approvalTtl, maxTtlMs: MAX_APPROVAL_TTL_MS, selfApproval: false, singleUse: true },
       cancel: { supported: true, runnerCancel: Boolean(executor.cancel) },
-      audit: { entries: audit.length, head: audit.head(), persistent: Boolean(options.stateDir) },
+      audit: { entries: audit.length, head: audit.head(), persistent: Boolean(options.stateDir), pending: pendingAudit.length, failure: audit.failure },
+      durability: { degraded: degraded ? { ...degraded } : null, writable: !degraded && !audit.failure },
       runner,
       tiers,
       activeRuns: orchestrator.activeRunIds().length,
@@ -550,8 +725,17 @@ export function createToolPlane(options: ServerOptions) {
         }
         const profile = isolationProfile({ manifest });
         const plan = planInstall(manifest, profile);
-        const registered = registry.register(manifest);
-        record({ action: 'tool.registered', outcome: 'accepted', actor: actorOf(role), subject: registered.manifest.id, detail: { digest: registered.manifest.source.digest, risk: profile.risk } });
+        assertWritable();
+        try {
+          registry.checkRegister(manifest);
+        } catch (error) {
+          record({ action: 'tool.registered', outcome: 'refused', actor: actorOf(role), subject: String(manifest.id), detail: { code: (error as { code?: string }).code ?? 'error', message: (error as Error).message } });
+          throw error;
+        }
+        const registered = commit(
+          { action: 'tool.registered', outcome: 'accepted', actor: actorOf(role), subject: manifest.id, detail: { digest: manifest.source.digest, risk: profile.risk } },
+          () => registry.register(manifest),
+        );
         return json(res, 201, { id: registered.manifest.id, state: registered.state, installPlan: plan, isolation: profile });
       }
 
@@ -559,14 +743,18 @@ export function createToolPlane(options: ServerOptions) {
       if (req.method === 'POST' && transition) {
         const body = (await readBody(req, maxBody)) as { to: string; evidenceId: string; actor: string };
         const toolId = decodeURIComponent(transition[1]!);
-        let moved;
+        assertWritable();
+        let from: string;
         try {
-          moved = registry.transition({ id: toolId, to: body.to as never, evidenceId: body.evidenceId, actor: body.actor });
+          from = registry.checkTransition({ id: toolId, to: body.to as never, evidenceId: body.evidenceId, actor: body.actor }).record.state;
         } catch (error) {
           record({ action: 'tool.transition', outcome: 'refused', actor: actorOf(role), subject: toolId, detail: { to: body.to, evidenceId: body.evidenceId, operator: body.actor, message: (error as Error).message } });
           throw error;
         }
-        record({ action: 'tool.transition', outcome: 'accepted', actor: actorOf(role), subject: toolId, detail: { to: moved.state, evidenceId: body.evidenceId, operator: body.actor } });
+        const moved = commit(
+          { action: 'tool.transition', outcome: 'accepted', actor: actorOf(role), subject: toolId, detail: { from, to: body.to, evidenceId: body.evidenceId, operator: body.actor } },
+          () => registry.transition({ id: toolId, to: body.to as never, evidenceId: body.evidenceId, actor: body.actor }),
+        );
         return json(res, 200, { id: moved.manifest.id, state: moved.state });
       }
 
@@ -594,8 +782,12 @@ export function createToolPlane(options: ServerOptions) {
         } else if (!acceptedKinds.includes(body.kind)) {
           throw new HttpError(`evidence kind "${body.kind}" cannot be posted here`, 403, 'EVIDENCE_NOT_ACCEPTED_HERE');
         }
-        const appended = ledger.append(body);
-        record({ action: 'evidence.posted', outcome: 'accepted', actor: actorOf(role), subject: appended.subject, detail: { evidenceId: appended.id, kind: appended.kind, phase: appended.phase, issuer: appended.issuer } });
+        assertWritable();
+        const prepared = ledger.prepare(body);
+        const appended = commit(
+          { action: 'evidence.posted', outcome: 'accepted', actor: actorOf(role), subject: prepared.subject, detail: { evidenceId: prepared.id, hash: prepared.hash, kind: prepared.kind, phase: prepared.phase, issuer: prepared.issuer } },
+          () => ledger.commit(prepared),
+        );
         return json(res, 201, { id: appended.id, hash: appended.hash, phase: appended.phase });
       }
 
@@ -613,20 +805,25 @@ export function createToolPlane(options: ServerOptions) {
           record({ action: 'run.refused', outcome: 'refused', actor: { kind: 'admin-token' }, subject: planId, correlationId, detail: { code: 'KILL_SWITCH_ENGAGED', reason: killSwitch.state().reason } });
           throw new HttpError(`kill switch engaged: ${killSwitch.state().reason}`, 423, 'KILL_SWITCH_ENGAGED');
         }
+        assertWritable();
         const initiator = await authorize(req, 'tools.execute', { action: 'run.refused', subject: planId, correlationId });
         const plan = orchestrator.getPlan(planId);
-        record({ action: 'run.requested', outcome: 'accepted', actor: actorOf(role, initiator), subject: planId, correlationId });
+        // Re-checked after the await: the plane may have degraded or the switch engaged meanwhile.
+        assertWritable();
+        if (killSwitch.engaged) {
+          record({ action: 'run.refused', outcome: 'refused', actor: actorOf(role, initiator), subject: planId, correlationId, detail: { code: 'KILL_SWITCH_ENGAGED', reason: killSwitch.state().reason } });
+          throw new HttpError(`kill switch engaged: ${killSwitch.state().reason}`, 423, 'KILL_SWITCH_ENGAGED');
+        }
+        // Write-ahead: the request is durable before anything runs.
+        record({ action: 'run.requested', outcome: 'accepted', actor: actorOf(role, initiator), subject: planId, correlationId, detail: { inputsDigest: orchestrator.planInputsDigest(planId) } });
         const { record: live, done } = orchestrator.start(plan, { correlationId, ...(initiator ? { initiator } : {}) });
-        const finished = done.then((run) => {
-          finishAudit(run);
-          return run;
-        });
+        const finished = done.then((run) => ({ run, audit: finishAudit(run) }));
         if (url.searchParams.get('wait') === 'false') {
           finished.catch(() => undefined);
           return json(res, 202, { run: live });
         }
-        const run = await finished;
-        return json(res, run.status === 'verified' ? 200 : 409, { run });
+        const { run, audit: finishedAudit } = await finished;
+        return json(res, run.status === 'verified' ? 200 : 409, { run, audit: finishedAudit });
       }
 
       const runCancel = /^\/v1\/runs\/([^/]+)\/cancel$/.exec(path);
@@ -647,17 +844,17 @@ export function createToolPlane(options: ServerOptions) {
             ? asExecutor
             : await authorize(req, 'tools.approve', { action: 'run.cancel-requested', subject: runId, correlationId });
         }
-        let cancelled;
-        try {
-          cancelled = orchestrator.cancel(runId, { by: by?.principalId ?? 'admin-token', reason });
-        } catch (error) {
-          const known = error as Error & { code?: string };
-          record({ action: 'run.cancel-requested', outcome: 'refused', actor: actorOf(role, by), subject: runId, correlationId, detail: { code: known.code ?? 'error', message: known.message } });
-          if (known.code === 'RUN_NOT_RUNNING') throw new HttpError(known.message, 409, 'RUN_NOT_RUNNING');
-          throw error;
+        const live = orchestrator.getRun(runId);
+        if (live.status !== 'running' || !orchestrator.activeRunIds().includes(runId)) {
+          const message = `run ${runId} is ${live.status}; only a running run can be cancelled`;
+          record({ action: 'run.cancel-requested', outcome: 'refused', actor: actorOf(role, by), subject: runId, correlationId, detail: { code: 'RUN_NOT_RUNNING', message } });
+          throw new HttpError(message, 409, 'RUN_NOT_RUNNING');
         }
-        record({ action: 'run.cancel-requested', outcome: 'accepted', actor: actorOf(role, by), subject: runId, correlationId, detail: { reason } });
-        return json(res, 202, { run: cancelled });
+        // Stopping is the safe side: the cancellation is audited first when
+        // the log can take it, and still happens (outbox, degraded) when not.
+        const audited = recordOrQueue({ action: 'run.cancel-requested', outcome: 'accepted', actor: actorOf(role, by), subject: runId, correlationId, detail: { reason } });
+        const cancelled = orchestrator.cancel(runId, { by: by?.principalId ?? 'admin-token', reason });
+        return json(res, 202, { run: cancelled, audit: audited.recorded ? { recorded: true } : { recorded: false, error: audited.error } });
       }
 
       const runGet = /^\/v1\/runs\/([^/]+)$/.exec(path);
@@ -692,25 +889,46 @@ export function createToolPlane(options: ServerOptions) {
             }
           }
           const actor = actorOf(role, by);
-          const { state, changed } = killSwitch.engage(actor, reason);
-          const cancelledRuns = orchestrator.cancelAll({ by: by?.principalId ?? 'admin-token', reason: `kill switch: ${reason}` });
-          let auditError: string | undefined;
+          const next = killSwitch.prepare(true, actor, reason);
+          const toCancel = orchestrator.activeRunIds();
+          // Audit first; stopping is never refused because the log or the
+          // disk failed: an unwritable entry goes to the outbox (degraded),
+          // and an engage that reached the log but not state.json is
+          // re-applied on restart.
+          const audited = recordOrQueue({ action: 'kill-switch.engaged', outcome: 'accepted', actor, subject: 'kill-switch', correlationId, detail: { reason, changed: next.changed, generation: next.state.generation, cancelledRuns: toCancel } });
+          let state = next.state;
+          let durable = true;
           try {
-            record({ action: 'kill-switch.engaged', outcome: 'accepted', actor, subject: 'kill-switch', correlationId, detail: { reason, changed, generation: state.generation, cancelledRuns } });
+            if (next.changed) state = killSwitch.commit(next.state).state;
           } catch (error) {
-            // Stopping is never undone because the log could not be written; the failure is reported.
-            auditError = (error as Error).message;
+            if (!(error instanceof StoreError)) throw error;
+            // In memory the switch is engaged; it just is not on disk yet.
+            durable = false;
+            state = killSwitch.state();
+            degrade(`state write failed while engaging the kill switch (${error.message})`);
           }
+          const cancelledRuns = orchestrator.cancelAll({ by: by?.principalId ?? 'admin-token', reason: `kill switch: ${reason}` });
           const runner = await signalRunner(true, reason);
-          return json(res, 200, { killSwitch: state, cancelledRuns, runner, ...(auditError ? { auditError } : {}) });
+          return json(res, 200, {
+            killSwitch: state,
+            cancelledRuns,
+            runner,
+            durable,
+            audit: audited.recorded ? { recorded: true } : { recorded: false, error: audited.error },
+            ...(audited.recorded ? {} : { auditError: audited.error }),
+          });
         }
         let by: RunInitiator | undefined;
         if (options.coreIdentity) {
           by = await authorize(req, 'tools.approve', { action: 'kill-switch.refused', subject: 'kill-switch', correlationId });
         }
         const actor = actorOf(role, by);
-        const { state, changed } = killSwitch.release(actor, reason);
-        record({ action: 'kill-switch.released', outcome: 'accepted', actor, subject: 'kill-switch', correlationId, detail: { reason, changed, generation: state.generation } });
+        // Resuming is the consequential act: no durable audit entry, no release.
+        const next = killSwitch.prepare(false, actor, reason);
+        const { state } = commit(
+          { action: 'kill-switch.released', outcome: 'accepted', actor, subject: 'kill-switch', correlationId, detail: { reason, changed: next.changed, generation: next.state.generation } },
+          () => (next.changed ? killSwitch.commit(next.state) : { state: killSwitch.state(), changed: false }),
+        );
         const runner = await signalRunner(false, reason);
         return json(res, 200, { killSwitch: state, runner });
       }
@@ -729,16 +947,23 @@ export function createToolPlane(options: ServerOptions) {
         }
         const requester = (await authorize(req, 'tools.execute', { action: 'approval.requested', subject: body.planId, correlationId }))!;
         const plan = orchestrator.getPlan(body.planId);
+        assertWritable();
         try {
-          const approval = approvals.request({
+          // The digest is recomputed from the plan's frozen inputs (and
+          // checked against the digest taken when the plan was made): what
+          // the approver is shown is exactly what a run will execute.
+          const prepared = approvals.prepareRequest({
             planId: plan.id,
-            inputsDigest: inputsDigestOf(orchestrator.planInputs(plan.id)),
+            inputsDigest: orchestrator.planInputsDigest(plan.id),
             bindings: orchestrator.approvalBindings(plan.id),
             requester,
             ttlMs: body.ttlMs === undefined ? approvalTtl : (body.ttlMs as number),
           });
-          record({ action: 'approval.requested', outcome: 'accepted', actor: actorOf(role, requester), subject: approval.id, correlationId, detail: { planId: plan.id, bindings: approval.bindings, expiresAt: approval.expiresAt, inputsDigest: approval.inputsDigest } });
-          return json(res, 201, { approval });
+          const approval = commit(
+            { action: 'approval.requested', outcome: 'accepted', actor: actorOf(role, requester), subject: prepared.id, correlationId, detail: { planId: plan.id, bindings: prepared.bindings, expiresAt: prepared.expiresAt, inputsDigest: prepared.inputsDigest } },
+            () => approvals.commitRequest(prepared),
+          );
+          return json(res, 201, { approval, inputs: orchestrator.planInputs(plan.id) });
         } catch (error) {
           if (error instanceof ControlError) {
             record({ action: 'approval.requested', outcome: 'refused', actor: actorOf(role, requester), subject: plan.id, correlationId, detail: { code: error.code, message: error.message } });
@@ -775,9 +1000,14 @@ export function createToolPlane(options: ServerOptions) {
           throw new HttpError('approvals need a Core verifier and an approver rule', 503, 'APPROVALS_UNAVAILABLE');
         }
         const approver = (await authorize(req, 'tools.approve', { action, subject: id, correlationId }))!;
+        assertWritable();
+        if (killSwitch.engaged && body.decision === 'grant') throw new HttpError(`kill switch engaged: ${killSwitch.state().reason}`, 423, 'KILL_SWITCH_ENGAGED');
         try {
-          const approval = approvals.decide(id, { approver, decision: body.decision, reason: typeof body.reason === 'string' ? body.reason : '' });
-          record({ action, outcome: 'accepted', actor: actorOf(role, approver), subject: id, correlationId, detail: { planId: approval.planId, reason: approval.reason, requestedBy: approval.requestedBy.principalId } });
+          const next = approvals.prepareDecision(id, { approver, decision: body.decision, reason: typeof body.reason === 'string' ? body.reason : '' });
+          const approval = commit(
+            { action, outcome: 'accepted', actor: actorOf(role, approver), subject: id, correlationId, detail: { planId: next.planId, reason: next.reason, requestedBy: next.requestedBy.principalId, inputsDigest: next.inputsDigest, decidedAt: next.decidedAt } },
+            () => approvals.commitDecision(next),
+          );
           return json(res, 200, { approval });
         } catch (error) {
           if (error instanceof ControlError) {
@@ -801,6 +1031,8 @@ export function createToolPlane(options: ServerOptions) {
           length: verification.length,
           head: verification.head,
           chain: { ok: verification.ok, problem: verification.problem },
+          pending: pendingAudit.length,
+          degraded: degraded ? { ...degraded } : null,
         });
       }
 

@@ -23,6 +23,38 @@ import type { ToolRegistry } from './registry.js';
 import type { ToolRecord } from './contracts.js';
 import { enforcementGaps, type Enforcement } from './runner/tiers.js';
 import type { RunInitiator } from './identity.js';
+import { canonical } from './audit.js';
+import { inputsDigestOf } from './control.js';
+
+/**
+ * Deep copy through JSON: what is kept (and later executed and digested) is
+ * exactly the JSON value, with no shared references to the caller's objects.
+ * A value JSON cannot represent faithfully (cycle, BigInt, function, Date…)
+ * is refused rather than silently changed.
+ */
+export function jsonCopy<T>(value: T, where: string): T {
+  let text: string | undefined;
+  try {
+    text = JSON.stringify(value);
+  } catch (error) {
+    throw Object.assign(new Error(`${where} is not JSON-serializable: ${(error as Error).message}`), { code: 'INVALID_INPUT' });
+  }
+  if (text === undefined) throw Object.assign(new Error(`${where} is not JSON-serializable`), { code: 'INVALID_INPUT' });
+  const copy = JSON.parse(text) as T;
+  if (canonical(copy) !== canonical(value)) {
+    throw Object.assign(new Error(`${where} does not survive a JSON round trip unchanged (Date, Map, undefined member, non-finite number…)`), { code: 'INVALID_INPUT' });
+  }
+  return copy;
+}
+
+/** Freezes every object reachable from `value`; returns `value`. */
+export function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child);
+  }
+  return value;
+}
 
 export class ContractError extends Error {
   constructor(message: string, readonly path: string) {
@@ -162,6 +194,14 @@ export interface ApprovalContext {
   plan: ExecutionPlan;
   step: PlanStep;
   runId: string;
+  /** When the run started; an approval decided later does not cover it. */
+  runStartedAt: string;
+  /**
+   * Digest of the plan's bound inputs, recomputed from the frozen copy right
+   * before this candidate would run. The approval must have been granted for
+   * exactly this digest.
+   */
+  inputsDigest: string;
   tool: ToolRecord;
   isolation: IsolationProfile;
   initiator?: RunInitiator;
@@ -263,8 +303,15 @@ export class Orchestrator {
       });
     }
 
+    // The plan and its inputs are deep-copied and frozen: nothing the caller
+    // still holds (the TaskSpec, the returned plan) can change what an
+    // approver later sees or what a run later executes.
+    const inputs = task.steps.map((step, index) => (step.input === undefined ? undefined : jsonCopy(step.input, `steps[${index}].input`)));
+    deepFreeze(inputs);
+    deepFreeze(plan);
     this.plans.set(plan.id, plan);
-    this.inputs.set(plan.id, task.steps.map((step) => step.input));
+    this.inputs.set(plan.id, inputs);
+    this.inputDigests.set(plan.id, inputsDigestOf(this.normalized(inputs)));
     return plan;
   }
 
@@ -293,7 +340,13 @@ export class Orchestrator {
    * the trace id is forwarded to the runner, so a run can be followed from
    * Core's audit log to the bytes that executed.
    */
-  start(plan: ExecutionPlan, context: RunContext = {}): { record: RunRecord; done: Promise<RunRecord> } {
+  start(given: ExecutionPlan, context: RunContext = {}): { record: RunRecord; done: Promise<RunRecord> } {
+    // Run the plan this orchestrator made and froze, never the caller's
+    // object: a look-alike plan with the same id but other steps is refused.
+    const plan = this.getPlan(given.id);
+    if (given !== plan && canonical(given) !== canonical(plan)) {
+      throw Object.assign(new Error(`plan ${given.id} differs from the plan that was made; refusing to run it`), { code: 'PLAN_TAMPERED' });
+    }
     const record: RunRecord = {
       id: `run-${randomUUID()}`,
       planId: plan.id,
@@ -357,7 +410,26 @@ export class Orchestrator {
 
   /** The bound inputs of a plan, as a digest an approval can pin. */
   planInputs(planId: string): unknown[] {
-    return this.inputsOf(this.getPlan(planId)).map((value) => (value === undefined ? null : value));
+    return jsonCopy(this.normalized(this.inputsOf(this.getPlan(planId))), 'plan inputs');
+  }
+
+  /**
+   * Digest of the plan's bound inputs, recomputed now from the frozen copy
+   * and checked against the digest taken when the plan was made. Throws
+   * (`PLAN_INPUTS_CHANGED`) if they ever differ.
+   */
+  planInputsDigest(planId: string): string {
+    const plan = this.getPlan(planId);
+    const now = inputsDigestOf(this.normalized(this.inputsOf(plan)));
+    const atPlan = this.inputDigests.get(plan.id);
+    if (now !== atPlan) {
+      throw Object.assign(new Error(`plan ${plan.id} inputs hash to ${now}, not the ${atPlan ?? 'missing'} recorded when it was made`), { code: 'PLAN_INPUTS_CHANGED' });
+    }
+    return now;
+  }
+
+  private normalized(inputs: unknown[]): unknown[] {
+    return inputs.map((value) => (value === undefined ? null : value));
   }
 
   /**
@@ -467,7 +539,14 @@ export class Orchestrator {
         // primary's, and an approval granted before a rescan raised the risk
         // does not cover the new tier.
         if (profile.requiresHumanApproval) {
-          const verdict = this.approve({ plan, step, runId: record.id, tool: candidate, isolation: profile, ...(record.initiator ? { initiator: record.initiator } : {}) });
+          let inputsDigest: string;
+          try {
+            inputsDigest = this.planInputsDigest(plan.id);
+          } catch (error) {
+            stepRun.attempts.push({ toolId: candidate.manifest.id, startedAt: this.nowIso(), endedAt: this.nowIso(), outcome: 'refused', detail: (error as Error).message });
+            return end('blocked', 'plan inputs changed after planning');
+          }
+          const verdict = this.approve({ plan, step, runId: record.id, runStartedAt: record.startedAt, inputsDigest, tool: candidate, isolation: profile, ...(record.initiator ? { initiator: record.initiator } : {}) });
           if (!verdict.granted) {
             stepRun.attempts.push({
               toolId: candidate.manifest.id,
@@ -517,7 +596,9 @@ export class Orchestrator {
                 tool: candidate,
                 isolation: profile,
                 capability: step.capability,
-                input: stepInput,
+                // A private copy: an executor that mutates its input cannot
+                // reach the plan's frozen inputs or a later attempt's.
+                input: stepInput === undefined ? undefined : jsonCopy(stepInput, `$[${step.index}].input`),
                 timeoutMs: step.timeoutMs,
                 signal: controller.signal,
                 ...(record.correlationId ? { correlationId: record.correlationId } : {}),
@@ -651,6 +732,7 @@ export class Orchestrator {
 
   /** Plan-time inputs are kept with the plan, so a plan replayed later uses the same bytes. */
   private readonly inputs = new Map<string, unknown[]>();
+  private readonly inputDigests = new Map<string, string>();
 
   private inputsOf(plan: ExecutionPlan): unknown[] {
     const inputs = this.inputs.get(plan.id);

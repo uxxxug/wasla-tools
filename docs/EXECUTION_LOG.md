@@ -3,6 +3,23 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-13 — Approval ⇄ inputs binding and write-ahead audit (on PR #22)
+
+- Review of PR #22 head 53132d4: `ApprovalRecord.inputsDigest` was stored but never
+  compared (`ApprovalCheck` had no digest); the orchestrator kept the caller's input
+  references; consumption mutated the approval before its audit entry; approve/deny,
+  kill-switch release, tool register/transition and evidence posts changed state before
+  the audit append; `finishAudit` failures went to stderr only.
+- Fix: frozen JSON deep copy of plan + inputs, digest recomputed before every gated
+  attempt and compared in `ApprovalStore.evaluate()`; approvals do not cover runs that
+  started before the decision; look-alike plans refused. Write-ahead commit for every
+  durable change, rollback of failed appends, torn-tail recovery, `audit.seq` in
+  `state.json` reconciled on start, audit outbox, degraded mode.
+- Tests: `tests/approval-binding.test.ts` (16), `tests/audit-durability.test.ts` (16,
+  fault injection at the audit fs boundary and the snapshot write). Local: 356 passed,
+  38 skipped (KVM / cgroup delegation), 1 host-specific failure that also fails on
+  `main` (seccomp clone3 test, gVisor-like sandbox kernel). CI: see the PR.
+
 ## 2026-12-13 — Control plane around isolated execution (control-plane PR)
 
 - Audit of `main` b5e5944: approvals were never wired (`server.ts` passed no
