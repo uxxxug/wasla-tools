@@ -8,7 +8,7 @@ execute tools and does not announce success without evidence.
 ```bash
 npm ci
 npm run typecheck
-npm test          # 275 tests; the 13 real-KVM tests skip without /dev/kvm
+npm test          # 363 tests; real-KVM and cgroup-delegation tests skip without /dev/kvm or a delegated cgroup (CI runs them)
 npm run test:kvm  # real Firecracker microVMs (needs /dev/kvm, RUNNER_GUEST_DIR, RUNNER_VM_CGROUP_PARENT)
 npm run check:docs
 ```
@@ -86,7 +86,7 @@ sandbox.
 
 ## Status
 
-Prototype (275 tests + 13 real-KVM tests, typecheck + build clean). Not deployed, no real scan
+Prototype (363 tests including the environment-gated real-KVM ones, typecheck + build clean). Not deployed, no real scan
 performed. The bubblewrap runner enforces namespaces, a custom seccomp profile,
 per-run cgroup v2 limits and an egress allowlist proxy, all exercised in CI on
 ubuntu-24.04 (Node 22, plus a separate Node 26.15.0 job) and a production-mode smoke of the built runner.
