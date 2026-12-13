@@ -17,6 +17,7 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, re
 import { dirname } from 'node:path';
 import type { ToolRecord } from './contracts.js';
 import type { EvidenceRecord } from './evidence.js';
+import type { ApprovalRecord, KillSwitchState } from './control.js';
 
 export interface PlaneSnapshot {
   /** Bumped when the on-disk shape changes; an unknown version is refused. */
@@ -24,6 +25,8 @@ export interface PlaneSnapshot {
   savedAt: string;
   evidence: EvidenceRecord[];
   records: ToolRecord[];
+  /** Kill switch and approvals (`control.ts`). Absent in snapshots written before they existed: kill switch off, no approvals. */
+  control?: { killSwitch: KillSwitchState; approvals: ApprovalRecord[] };
 }
 
 export class StoreError extends Error {

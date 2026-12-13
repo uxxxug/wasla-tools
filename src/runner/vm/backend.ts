@@ -21,7 +21,7 @@
  * deadline, and `cancel` is invoked as the kill switch.
  */
 
-import type { Executor, ExecutorResult } from '../../orchestrator.js';
+import type { Executor, ExecutorResult, RunnerCapabilities } from '../../orchestrator.js';
 import type { Enforcement } from '../tiers.js';
 import { type GuestImage, type VMAttestation, type VMExecutionResult, type VMRunRequest, lifecycleProblems, vmRunRequestProblems } from './contracts.js';
 import { vmAttestationProblems } from './attestation.js';
@@ -69,8 +69,28 @@ function enforcementOf(attestation: VMAttestation): Enforcement {
 }
 
 /** Wraps a VM backend as an `Executor`. Refuses rather than degrading when no usable VM exists. */
-export function createVMExecutor(options: VMExecutorOptions = {}): Executor {
+export function createVMExecutor(options: VMExecutorOptions = {}): Executor & { capabilities(): Promise<Omit<RunnerCapabilities, 'killSwitch'>> } {
   return {
+    async capabilities(): Promise<Omit<RunnerCapabilities, 'killSwitch'>> {
+      let capability: VMBackendCapability | null = null;
+      let reason: string | undefined;
+      if (!options.backend) reason = 'vm backend not configured';
+      else {
+        try {
+          capability = await options.backend.capability();
+          if (!capability.available) reason = `vm backend unavailable: ${capability.reason ?? 'unknown'}`;
+        } catch (error) {
+          reason = `vm backend capability probe failed: ${(error as Error).message}`;
+        }
+      }
+      const tier = reason ? { runs: false, boundary: null, reason } : { runs: true, boundary: 'vm' as const };
+      return {
+        runner: options.backend?.name ?? 'vm',
+        production: false,
+        tiers: { low: { ...tier }, medium: { ...tier }, high: { ...tier }, critical: { ...tier } },
+        details: { kvm: capability?.kvm ?? false, ...(options.image ? { imageRef: options.image.imageRef } : {}) },
+      };
+    },
     async execute(request): Promise<ExecutorResult> {
       const started = Date.now();
       const backend = options.backend;

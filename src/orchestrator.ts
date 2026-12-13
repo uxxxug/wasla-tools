@@ -31,6 +31,13 @@ export class ContractError extends Error {
   }
 }
 
+export class RunCancelledError extends Error {
+  constructor(readonly reason: string) {
+    super(`run cancelled: ${reason}`);
+    this.name = 'RunCancelledError';
+  }
+}
+
 export class StepTimeoutError extends Error {
   constructor(readonly timeoutMs: number) {
     super(`step exceeded ${timeoutMs}ms`);
@@ -125,15 +132,56 @@ export interface Executor {
     /** Trace id of the request that started the run; forwarded to runners and recorded in evidence. */
     correlationId?: string;
   }): Promise<ExecutorResult>;
+  /** Asks the runner to stop one run (best effort; aborting `signal` is the primary path). */
+  cancel?(runId: string): Promise<boolean>;
+  /** Latches (or releases) the runner's own kill switch, which also kills every live execution. */
+  killSwitch?(engaged: boolean, reason: string): Promise<void>;
+  /** What the runner can enforce per tier, as probed on its host. */
+  capabilities?(): Promise<RunnerCapabilities>;
 }
+
+/** Per-tier answer a runner gives about itself (`GET /v1/capabilities` on a runner). */
+export interface TierCapability {
+  /** The runner would start a tool of this tier. */
+  runs: boolean;
+  /** Boundary it would apply; null when it refuses the tier. */
+  boundary: 'none' | 'namespace-sandbox' | 'vm' | null;
+  reason?: string;
+}
+
+export interface RunnerCapabilities {
+  runner: string;
+  production: boolean;
+  /** The runner's own latch; filled in by its HTTP surface, absent from an in-process executor. */
+  killSwitch?: { engaged: boolean; reason: string | null };
+  tiers: Record<'low' | 'medium' | 'high' | 'critical', TierCapability>;
+  details?: Record<string, unknown>;
+}
+
+export interface ApprovalContext {
+  plan: ExecutionPlan;
+  step: PlanStep;
+  runId: string;
+  tool: ToolRecord;
+  isolation: IsolationProfile;
+  initiator?: RunInitiator;
+}
+
+export type ApprovalAnswer = boolean | { granted: boolean; detail: string; approvalId?: string };
 
 export interface OrchestratorDeps {
   registry: ToolRegistry;
   ledger: EvidenceLedger;
   executor: Executor;
   now?: () => Date;
-  /** Human approval for tools whose profile requires it. */
-  approvals?: (tool: ToolRecord, isolation: IsolationProfile) => boolean;
+  /**
+   * Human approval for tools whose profile requires it, asked for every
+   * candidate (primary and fallbacks) right before it would run. Absent or
+   * not granted ⇒ that candidate is refused.
+   */
+  approvals?: (context: ApprovalContext) => ApprovalAnswer;
+  /** Kill switch: a non-null reason stops new runs and every attempt not yet started. */
+  halted?: () => string | null;
   /**
    * When set, a result is verified only if the runner's attested enforcement
    * meets the tool's tier (`runner/tiers.ts`). The server sets this in
@@ -141,6 +189,11 @@ export interface OrchestratorDeps {
    * verified run there, whatever it reports as output.
    */
   requireEnforcement?: { production?: boolean };
+}
+
+export interface RunContext {
+  initiator?: RunInitiator;
+  correlationId?: string;
 }
 
 /** Ordered reliability signal: a tool that has never run scores below one that has. */
@@ -160,6 +213,7 @@ function pickTools(registry: ToolRegistry, capability: string): ToolRecord[] {
 export class Orchestrator {
   private readonly plans = new Map<string, ExecutionPlan>();
   private readonly runs = new Map<string, RunRecord>();
+  private readonly active = new Map<string, AbortController>();
 
   constructor(private readonly deps: OrchestratorDeps) {}
 
@@ -226,14 +280,20 @@ export class Orchestrator {
     return run;
   }
 
+  /** Runs a plan to completion. Equivalent to `start(plan, context).done`. */
+  async run(plan: ExecutionPlan, context: RunContext = {}): Promise<RunRecord> {
+    return this.start(plan, context).done;
+  }
+
   /**
-   * Runs a plan. `context.initiator` is the Core principal that asked for it
-   * and `context.correlationId` the request's trace id; both are copied into
-   * the run record and into every execution evidence record, and the trace id
-   * is forwarded to the runner, so a run can be followed from Core's audit
-   * log to the bytes that executed.
+   * Starts a plan and returns the live record at once, with `done` settling
+   * when the run ends. `context.initiator` is the Core principal that asked
+   * for it and `context.correlationId` the request's trace id; both are
+   * copied into the run record and into every execution evidence record, and
+   * the trace id is forwarded to the runner, so a run can be followed from
+   * Core's audit log to the bytes that executed.
    */
-  async run(plan: ExecutionPlan, context: { initiator?: RunInitiator; correlationId?: string } = {}): Promise<RunRecord> {
+  start(plan: ExecutionPlan, context: RunContext = {}): { record: RunRecord; done: Promise<RunRecord> } {
     const record: RunRecord = {
       id: `run-${randomUUID()}`,
       planId: plan.id,
@@ -244,6 +304,107 @@ export class Orchestrator {
       ...(context.correlationId ? { correlationId: context.correlationId } : {}),
     };
     this.runs.set(record.id, record);
+    const controller = new AbortController();
+    this.active.set(record.id, controller);
+    const done = this.execute(plan, record, controller.signal).finally(() => {
+      this.active.delete(record.id);
+    });
+    return { record, done };
+  }
+
+  /**
+   * Asks a running run to stop. The run's signal is aborted (every executor
+   * sees it, and the attempt deadline race rejects at once even for an
+   * executor that ignores it), the runner is asked to cancel as well, and the
+   * run ends `cancelled`. A run that already ended is refused, not rewritten.
+   */
+  cancel(runId: string, request: { by: string; reason: string; killSwitch?: boolean }): RunRecord {
+    const record = this.getRun(runId);
+    const controller = this.active.get(runId);
+    if (!controller || record.status !== 'running') {
+      throw Object.assign(new Error(`run ${runId} is ${record.status}; only a running run can be cancelled`), { code: 'RUN_NOT_RUNNING' });
+    }
+    if (!record.cancellation) {
+      record.cancellation = { requestedAt: this.nowIso(), by: request.by, reason: request.reason, killSwitch: Boolean(request.killSwitch) };
+    }
+    controller.abort(new RunCancelledError(request.reason));
+    void this.deps.executor.cancel?.(runId).catch(() => false);
+    return record;
+  }
+
+  /** Cancels every running run (kill switch). Returns the ids it cancelled. */
+  cancelAll(request: { by: string; reason: string }): string[] {
+    const ids = [...this.active.keys()];
+    for (const id of ids) {
+      try {
+        this.cancel(id, { ...request, killSwitch: true });
+      } catch {
+        // ended between listing and cancelling
+      }
+    }
+    return ids;
+  }
+
+  /** Ids of runs that have not ended. */
+  activeRunIds(): string[] {
+    return [...this.active.keys()];
+  }
+
+  /** Settles when no run is active (used by tests and graceful shutdown). */
+  async idle(): Promise<void> {
+    while (this.active.size > 0) await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+
+  /** The bound inputs of a plan, as a digest an approval can pin. */
+  planInputs(planId: string): unknown[] {
+    return this.inputsOf(this.getPlan(planId)).map((value) => (value === undefined ? null : value));
+  }
+
+  /**
+   * Every (step, tool) pair of a plan that would need a human approval if it
+   * ran, with the artifact digest and risk tier it would run at now.
+   */
+  approvalBindings(planId: string): Array<{ stepIndex: number; toolId: string; artifactDigest: string; risk: IsolationProfile['risk'] }> {
+    const plan = this.getPlan(planId);
+    const out: Array<{ stepIndex: number; toolId: string; artifactDigest: string; risk: IsolationProfile['risk'] }> = [];
+    for (const step of plan.steps) {
+      if (!step.toolId) continue;
+      for (const id of [step.toolId, ...step.fallbackToolIds]) {
+        const tool = this.deps.registry.get(id);
+        const profile = isolationProfile({ manifest: tool.manifest, scan: tool.scan });
+        if (profile.requiresHumanApproval) out.push({ stepIndex: step.index, toolId: id, artifactDigest: tool.manifest.source.digest, risk: profile.risk });
+      }
+    }
+    return out;
+  }
+
+  private approve(context: ApprovalContext): { granted: boolean; detail: string; approvalId?: string } {
+    const answer = this.deps.approvals?.(context);
+    if (answer === undefined) return { granted: false, detail: 'no approval mechanism is configured' };
+    if (typeof answer === 'boolean') return { granted: answer, detail: answer ? 'approved' : 'not granted' };
+    return answer;
+  }
+
+  private async execute(plan: ExecutionPlan, record: RunRecord, runSignal: AbortSignal): Promise<RunRecord> {
+    const end = (status: RunRecord['status'], failure?: string): RunRecord => {
+      record.status = status;
+      if (failure !== undefined) record.failure = failure;
+      record.endedAt = this.nowIso();
+      return record;
+    };
+    const stopped = (stepRun: StepRun | undefined, toolId: string): RunRecord | null => {
+      const halt = this.deps.halted?.() ?? null;
+      if (!runSignal.aborted && !halt) return null;
+      const why = record.cancellation?.reason ?? (halt ? `kill switch engaged: ${halt}` : 'cancelled');
+      if (!record.cancellation && halt) record.cancellation = { requestedAt: this.nowIso(), by: 'kill-switch', reason: halt, killSwitch: true };
+      stepRun?.attempts.push({ toolId, startedAt: this.nowIso(), endedAt: this.nowIso(), outcome: 'cancelled', detail: `not started: ${why}` });
+      return end('cancelled', `cancelled: ${why}`);
+    };
+
+    {
+      const halted = stopped(undefined, 'none');
+      if (halted) return halted;
+    }
 
     let previousOutput: unknown = undefined;
     for (const step of plan.steps) {
@@ -258,27 +419,10 @@ export class Orchestrator {
           outcome: 'refused',
           detail: `no tool could serve ${step.capability}`,
         });
-        record.status = 'blocked';
-        record.failure = `no tool could serve ${step.capability}`;
-        record.endedAt = this.nowIso();
-        return record;
+        return end('blocked', `no tool could serve ${step.capability}`);
       }
 
       const tool = this.deps.registry.get(step.toolId);
-      if (step.isolation.requiresHumanApproval && !(this.deps.approvals?.(tool, step.isolation) ?? false)) {
-        stepRun.attempts.push({
-          toolId: tool.manifest.id,
-          startedAt: this.nowIso(),
-          endedAt: this.nowIso(),
-          outcome: 'refused',
-          detail: `human approval required (${step.isolation.risk}) and not granted`,
-        });
-        record.status = 'blocked';
-        record.failure = `approval missing for ${tool.manifest.id}`;
-        record.endedAt = this.nowIso();
-        return record;
-      }
-
       const contract = tool.manifest.capabilities.find((capability) => capability.name === step.capability);
       if (!contract) {
         stepRun.attempts.push({
@@ -288,10 +432,7 @@ export class Orchestrator {
           outcome: 'refused',
           detail: `tool ${tool.manifest.id} no longer declares ${step.capability}`,
         });
-        record.status = 'blocked';
-        record.failure = `contract drift on ${tool.manifest.id}`;
-        record.endedAt = this.nowIso();
-        return record;
+        return end('blocked', `contract drift on ${tool.manifest.id}`);
       }
 
       // A step that declares no input consumes the previous step's verified
@@ -310,34 +451,66 @@ export class Orchestrator {
           outcome: 'invalid-output',
           detail: `input does not satisfy ${step.capability}: ${(error as Error).message}`,
         });
-        record.status = 'failed';
-        record.failure = `invalid input for ${step.capability}`;
-        record.endedAt = this.nowIso();
-        return record;
+        return end('failed', `invalid input for ${step.capability}`);
       }
 
       const chain = [tool, ...step.fallbackToolIds.map((id) => this.deps.registry.get(id))];
       let settled = false;
+      let ran = false;
+      const approvalMissing: string[] = [];
       for (const candidate of chain) {
         if (settled) break;
         if (candidate.state !== 'available') continue;
         const profile = isolationProfile({ manifest: candidate.manifest, scan: candidate.scan });
+        // Approval is decided per candidate, with the profile it would run
+        // at now: a fallback that needs approval is not covered by the
+        // primary's, and an approval granted before a rescan raised the risk
+        // does not cover the new tier.
+        if (profile.requiresHumanApproval) {
+          const verdict = this.approve({ plan, step, runId: record.id, tool: candidate, isolation: profile, ...(record.initiator ? { initiator: record.initiator } : {}) });
+          if (!verdict.granted) {
+            stepRun.attempts.push({
+              toolId: candidate.manifest.id,
+              startedAt: this.nowIso(),
+              endedAt: this.nowIso(),
+              outcome: 'refused',
+              detail: `human approval required (${profile.risk}) and not granted: ${verdict.detail}`,
+            });
+            approvalMissing.push(candidate.manifest.id);
+            continue;
+          }
+          if (verdict.approvalId && !(record.approvals ?? []).includes(verdict.approvalId)) {
+            record.approvals = [...(record.approvals ?? []), verdict.approvalId];
+          }
+        }
         for (let attempt = 0; attempt <= step.retries && !settled; attempt += 1) {
+          const halted = stopped(stepRun, candidate.manifest.id);
+          if (halted) return halted;
+          ran = true;
           const startedAt = this.nowIso();
           const controller = new AbortController();
+          const onRunAbort = (): void => controller.abort(runSignal.reason);
+          runSignal.addEventListener('abort', onRunAbort, { once: true });
           const timer = setTimeout(() => controller.abort(), step.timeoutMs);
+          let raced: NodeJS.Timeout | undefined;
           try {
-            // The timeout is enforced here, not by trusting the executor. An
-            // executor that ignores the AbortSignal (or never settles) must
-            // still lose: the race rejects at the deadline, the controller is
-            // aborted, and the attempt is recorded as a timeout.
-            let raced: NodeJS.Timeout | undefined;
+            // The timeout and the cancellation are enforced here, not by
+            // trusting the executor. An executor that ignores the AbortSignal
+            // (or never settles) must still lose: the race rejects at the
+            // deadline or on cancel, the controller is aborted, and the
+            // attempt is recorded as a timeout or a cancellation.
             const deadline = new Promise<never>((_, reject) => {
               raced = setTimeout(() => {
                 controller.abort();
                 reject(new StepTimeoutError(step.timeoutMs));
               }, step.timeoutMs);
             });
+            const cancelled = new Promise<never>((_, reject) => {
+              const fire = (): void => reject(new RunCancelledError(record.cancellation?.reason ?? 'cancelled'));
+              if (runSignal.aborted) fire();
+              else runSignal.addEventListener('abort', fire, { once: true });
+            });
+            cancelled.catch(() => undefined);
             const result = await Promise.race([
               this.deps.executor.execute({
                 runId: record.id,
@@ -350,10 +523,13 @@ export class Orchestrator {
                 ...(record.correlationId ? { correlationId: record.correlationId } : {}),
               }),
               deadline,
+              cancelled,
             ]);
             if (raced) clearTimeout(raced);
             clearTimeout(timer);
+            runSignal.removeEventListener('abort', onRunAbort);
             const endedAt = this.nowIso();
+            if (runSignal.aborted) throw new RunCancelledError(record.cancellation?.reason ?? 'cancelled');
             if (!result.ok) {
               stepRun.attempts.push({ toolId: candidate.manifest.id, startedAt, endedAt, outcome: 'failed', detail: result.detail });
               continue;
@@ -411,6 +587,7 @@ export class Orchestrator {
                 outputDigest: digestOf(result.output),
                 risk: profile.risk,
                 ...(record.correlationId ? { correlationId: record.correlationId } : {}),
+                ...(record.approvals?.length ? { approvals: [...record.approvals] } : {}),
                 ...(record.initiator
                   ? {
                       initiator: {
@@ -440,6 +617,13 @@ export class Orchestrator {
             settled = true;
           } catch (error) {
             clearTimeout(timer);
+            if (raced) clearTimeout(raced);
+            runSignal.removeEventListener('abort', onRunAbort);
+            if (runSignal.aborted || (error as Error).name === 'RunCancelledError') {
+              const why = record.cancellation?.reason ?? 'cancelled';
+              stepRun.attempts.push({ toolId: candidate.manifest.id, startedAt, endedAt: this.nowIso(), outcome: 'cancelled', detail: `cancelled while running: ${why}` });
+              return end('cancelled', `cancelled: ${why}`);
+            }
             const timeout = (error as Error).name === 'StepTimeoutError';
             const aborted = (error as Error).name === 'AbortError' || controller.signal.aborted;
             stepRun.attempts.push({
@@ -454,10 +638,8 @@ export class Orchestrator {
       }
 
       if (!settled) {
-        record.status = 'failed';
-        record.failure = `every candidate failed for ${step.capability}`;
-        record.endedAt = this.nowIso();
-        return record;
+        if (!ran && approvalMissing.length > 0) return end('blocked', `approval missing for ${approvalMissing.join(', ')}`);
+        return end('failed', `every candidate failed for ${step.capability}`);
       }
     }
 

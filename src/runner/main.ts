@@ -59,7 +59,7 @@ export function runnerFromEnv(env: NodeJS.ProcessEnv = process.env) {
   }
   const vm = env.RUNNER_VM_URL ? runnerClient({ url: env.RUNNER_VM_URL, token: env.RUNNER_VM_TOKEN }) : undefined;
   let mode: 'sandbox' | 'unisolated';
-  let executor;
+  let executor: import('../orchestrator.js').Executor;
   let ready: Promise<void> = Promise.resolve();
   if (sandboxAvailable()) {
     const sandbox = createSandboxRunner({
@@ -80,12 +80,28 @@ export function runnerFromEnv(env: NodeJS.ProcessEnv = process.env) {
     executor = createTieredExecutor({ sandbox, vm, production });
     mode = 'sandbox';
   } else if (env.RUNNER_ALLOW_UNISOLATED === '1' && !production) {
-    executor = createLocalRunner({ commands });
+    const local = createLocalRunner({ commands });
+    const none = { runs: true, boundary: 'none' as const, reason: 'development only: unisolated local runner' };
+    executor = Object.assign(local, {
+      capabilities: async () => ({
+        runner: 'local-unisolated',
+        production: false,
+        tiers: { low: { ...none }, medium: { ...none }, high: { ...none }, critical: { runs: false, boundary: null, reason: 'critical-risk tools require a VM runner' } },
+      }),
+    });
     mode = 'unisolated';
   } else {
     throw new Error('sandbox (bwrap/prlimit/taskset) unavailable; refusing to start an unisolated runner');
   }
-  const { server } = createRunnerServer({ token, executor });
+  const capabilities = executor.capabilities?.bind(executor);
+  const { server } = createRunnerServer({
+    token,
+    executor,
+    ...(capabilities ? { capabilities: async () => ({ ...(await capabilities()), production }) } : {}),
+    // The VM runner host has its own latch; engaging here engages it too, so
+    // a critical tool already running in a microVM is killed, not orphaned.
+    ...(vm ? { onKillSwitch: (engaged: boolean, reason: string) => vm.killSwitch(engaged, reason) } : {}),
+  });
   return { server, mode, production, vm: Boolean(vm), ready };
 }
 

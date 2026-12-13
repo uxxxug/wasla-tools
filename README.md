@@ -43,7 +43,9 @@ src/evidence.ts         append-only hash-chained ledger; no boolean success
 src/policy.ts           risk classification and least-privilege isolation
 src/registry.ts         lifecycle state machine and discrepancy reporting
 src/adapters/index.ts   8 adapters: OCI, WASM, CLI, npm, PyPI, MCP, OpenAPI, connector
-src/orchestrator.ts     plan by capability contract, validate, run, record
+src/orchestrator.ts     plan by capability contract, validate, run, cancel, record
+src/audit.ts            central append-only hash-chained audit log of control decisions
+src/control.ts          kill switch and human approvals (bound, expiring, single use)
 src/server.ts           authenticated HTTP surface; execution refused without a runner
 src/validate.ts         manifest gate (contract + cross-field rules)
 src/store.ts            atomic state snapshot; verified restore
@@ -110,8 +112,12 @@ Core and to the runner.
 | --- | --- |
 | `CORE_URL` | Core origin. Mandatory with `NODE_ENV=production` (https), otherwise the plane refuses to start |
 | `CORE_TIMEOUT_MS` | Verification timeout, 100–30000 (default 3000) |
-| `TOOL_RUN_PERMISSION` | Core permission required to start a run (Core publishes none for tools yet) |
+| `TOOL_RUN_PERMISSION` | Additional Core session permission required to start a run (optional; the tool permission itself is decided below) |
 | `TOOL_RUN_ROLES` | Comma-separated Core roles, at least one required |
+| `TOOL_CORE_PERMISSIONS` | `0` turns off asking Core `POST /v1/tools/access/check` for `tools.execute` / `tools.approve` — refused in production |
+| `TOOL_APPROVE_ROLES` | Additional Core roles an approver must hold (optional) |
+| `TOOL_ORGANIZATION_ID` | Organization (uuid) the tool permissions are checked against (optional) |
+| `TOOL_APPROVAL_TTL_MS` | Approval lifetime, 60000–86400000 (default 900000) |
 
 `schemas/PIN.json` records the `AuthenticatedPrincipal` shape at the pinned Core
 commit, and `tests/contract-parity.test.ts` holds the validator to it.

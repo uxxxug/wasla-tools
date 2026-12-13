@@ -3,6 +3,26 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-13 — Control plane around isolated execution (control-plane PR)
+
+- Audit of `main` b5e5944: approvals were never wired (`server.ts` passed no
+  `approvals`, so every `high`/`critical` tool was refused); the orchestrator asked
+  for approval only for the primary tool, so a fallback that needed approval would
+  have run on the primary's (latent — unreachable while nothing was approved);
+  no kill switch, cancel or capability endpoints; registry and run decisions were
+  recorded only as evidence, not in an append-only control audit.
+- Added: hash-chained audit log (`src/audit.ts`), kill switch and approval store
+  (`src/control.ts`), `tools.execute`/`tools.approve` decided by Core
+  (`POST /v1/tools/access/check`, wasla-core PR #130, ADR 0033), runner
+  `/v1/runs/:id/cancel`, `/v1/kill-switch` (latch, 423, VM `killAll`) and
+  `/v1/capabilities`, per-candidate approval in the orchestrator.
+- Falsification: disabling self-approval refusal, the audit `prevHash` check, the
+  runner 423 latch, the "no approval mechanism ⇒ refuse" default, per-candidate
+  approval and the production requirement for Core tool permissions each fails
+  at least one test.
+- Not done here: Core ingestion of audit entries (no Core endpoint — BLOCKED),
+  jailer (next PR, KVM-gated), quorum approvals (owner decision).
+
 ## 2026-12-13 — Guest pids.max proven, teardown failure proven (PR #21)
 
 - Re-audit of `main` c9050226 / [run 49042154534](https://github.com/uxxxug/wasla-tools/actions/runs/49042154534):
