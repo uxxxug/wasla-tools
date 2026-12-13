@@ -1,4 +1,5 @@
-# Tries to create n processes; RLIMIT_NPROC inside the guest must cap it.
+# Tries to create n processes; the guest tool cgroup's pids.max must cap it
+# (RLIMIT_NPROC is a backstop set above it).
 import json, os, sys, time
 n = int(json.load(sys.stdin)["n"])
 made, refused = 0, 0
