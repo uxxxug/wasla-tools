@@ -3,18 +3,26 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
-## 2026-12-13 — Teardown failure and fork-bomb limit proven (PR #21)
+## 2026-12-13 — Guest pids.max proven, teardown failure proven (PR #21)
 
 - Re-audit of `main` c9050226 / [run 49042154534](https://github.com/uxxxug/wasla-tools/actions/runs/49042154534):
   the memory test passes legitimately: the guest memcg `memory.events` `oom_kill`
   stops a 400 MiB tool in a 256 MiB guest in ~3 s, well before either deadline;
   no skip or weakened assertion.
-- Gaps closed: the fork-bomb test now also requires the guest `pids.events` `max`
-  counter to be non-zero (the pids controller, not the deadline alone, held the bomb);
-  new stand-in-VMM tests with a real run cgroup (required under `WASLA_REQUIRE_KVM=1`)
-  prove a process left behind outside the VMM's process group and session is killed
-  with the run cgroup, and that a run cgroup the host cannot remove fails the run with
-  no result and no attestation.
+- Finding (real KVM, [run 49050207903](https://github.com/uxxxug/wasla-tools/actions/runs/49050207903)):
+  the fork bomb reported guest `pids.events` `max` = 0. The agent set `RLIMIT_NPROC`
+  equal to `pids.max`; the kernel checks the rlimit first, so the bomb was held by the
+  rlimit and the cgroup limit was never exercised. Fix: `RLIMIT_NPROC` = `pids.max` + 8
+  (per-uid backstop), so `pids.max` is the limit; the fork-bomb and process-cap KVM
+  tests now require guest-counted `pids.max` refusals. Guest agent and rootfs re-pinned
+  (rootfs `sha256:89cb3e7f…`, rebuilt reproducibly in CI).
+- New stand-in-VMM tests with a real run cgroup (own subtree; required under
+  `WASLA_REQUIRE_KVM=1`): a process left behind in its own session is killed with the
+  run cgroup; a run cgroup the host cannot remove (EBUSY) fails the run with no result
+  and no attestation. The VMM-crash stand-in test gets a 20 s harness budget (2–5 s on
+  node 26, over vitest's 5 s default; it asserts nothing about time).
+- Green: [run 49050666249](https://github.com/uxxxug/wasla-tools/actions/runs/49050666249)
+  (KVM job 73/73, none skipped; probe VERIFIED on the new image).
 - Known limit: without a cgroup delegation (non-production only; production refuses
   it) a process that escapes the VMM's process group is not tracked.
 
