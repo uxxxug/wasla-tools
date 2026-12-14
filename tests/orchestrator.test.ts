@@ -144,6 +144,54 @@ describe('orchestrator', () => {
     expect(run.status).toBe('verified');
   });
 
+  it('asks for approval for every candidate, so a high-risk fallback cannot ride on the primary', async () => {
+    const ledger = new EvidenceLedger();
+    const registry = new ToolRegistry(ledger);
+    const asked: string[] = [];
+    const ran: string[] = [];
+    const orchestrator = new Orchestrator({
+      registry,
+      ledger,
+      executor: {
+        async execute({ tool }) {
+          ran.push(tool.manifest.id);
+          return tool.manifest.id === 'acme/first'
+            ? { ok: false, detail: 'crashed', measuredDigest: tool.manifest.source.digest, durationMs: 1 }
+            : { ok: true, output: { text: 'hello', length: 5 }, detail: '', measuredDigest: tool.manifest.source.digest, durationMs: 1 };
+        },
+      },
+      approvals: ({ tool }) => {
+        asked.push(tool.manifest.id);
+        return tool.manifest.id === 'acme/first' ? { granted: true, detail: 'ok', approvalId: 'appr-1' } : { granted: false, detail: 'not approved for this tool' };
+      },
+    });
+    const secrets = [{ name: 'API_TOKEN', required: true, scope: 'acme' }];
+    promote(registry, ledger, manifest({ id: 'acme/first', secrets }));
+    promote(registry, ledger, manifest({ id: 'acme/second', secrets }));
+    const run = await orchestrator.run(orchestrator.plan(task()));
+    expect(asked).toEqual(['acme/first', 'acme/second']);
+    expect(ran).toEqual(['acme/first']);
+    expect(run.status).not.toBe('verified');
+    expect(run.approvals).toEqual(['appr-1']);
+  });
+
+  it('stops before running anything while the kill switch is engaged', async () => {
+    let ran = 0;
+    const ledger = new EvidenceLedger();
+    const registry = new ToolRegistry(ledger);
+    const orchestrator = new Orchestrator({
+      registry,
+      ledger,
+      executor: { async execute({ tool }) { ran += 1; return { ok: true, output: { text: 'a', length: 1 }, detail: '', measuredDigest: tool.manifest.source.digest, durationMs: 1 }; } },
+      halted: () => 'incident drill',
+    });
+    promote(registry, ledger, manifest());
+    const run = await orchestrator.run(orchestrator.plan(task()));
+    expect(ran).toBe(0);
+    expect(run.status).toBe('cancelled');
+    expect(run.cancellation).toMatchObject({ killSwitch: true, reason: 'incident drill' });
+  });
+
   it('retries the configured number of times before falling through', async () => {
     let calls = 0;
     const ledger = new EvidenceLedger();

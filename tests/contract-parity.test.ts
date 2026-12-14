@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { TOOL_KINDS } from '../src/contracts.js';
 import { MANIFEST_REQUIRED } from '../src/validate.js';
 import { TRANSITIONS } from '../src/registry.js';
-import { CORE_ROLES, parsePrincipal } from '../src/identity.js';
+import { CORE_ROLES, TOOL_PERMISSIONS, parsePrincipal } from '../src/identity.js';
 
 /**
  * Consumer-side contract test.
@@ -27,6 +27,7 @@ const pin = JSON.parse(readFileSync(join(schemas, 'PIN.json'), 'utf8')) as {
   commit: string;
   files: Record<string, string>;
   consumes: { contract: string; file: string; schema: string; required: string[]; roles: string[] };
+  consumesToolAccess: { contract: string; request: { required: string[]; properties: string[] }; response: { required: string[] }; permissions: string[] };
 };
 
 function sha256(path: string): string {
@@ -76,5 +77,13 @@ describe('Core contract parity', () => {
       const { [field]: _dropped, ...rest } = sample;
       expect(parsePrincipal(rest), `without ${field}`).toBeNull();
     }
+  });
+
+  it('asks the pinned POST /v1/tools/access/check for exactly the published tool permissions', () => {
+    const access = pin.consumesToolAccess;
+    expect(access.contract).toBe('POST /v1/tools/access/check');
+    expect([...TOOL_PERMISSIONS]).toEqual(access.permissions);
+    expect(access.request).toEqual({ required: ['permission'], properties: ['permission', 'organization_id'] });
+    expect(access.response.required).toEqual(['allowed', 'principal_id', 'permission']);
   });
 });

@@ -181,3 +181,76 @@ export function initiatorOf(principal: CorePrincipal, verifiedAt: string): RunIn
     verifiedAt,
   };
 }
+
+/**
+ * Core tool permissions (Core ADR 0033). Kept outside the v1 `Permission`
+ * enum, so they never appear in `principal.permissions`; the only way to learn
+ * whether a principal holds one is to ask Core on its own session.
+ */
+export const TOOL_PERMISSIONS = ['tools.execute', 'tools.approve'] as const;
+export type ToolPermission = (typeof TOOL_PERMISSIONS)[number];
+
+/** Answers whether the session's principal holds `permission` (optionally in an organization). Throws `IdentityUnavailable`, never guesses. */
+export type ToolAccessChecker = (
+  credential: string,
+  request: { permission: ToolPermission; organizationId?: string; correlationId?: string },
+) => Promise<{ allowed: boolean; principalId: string } | null>;
+
+/**
+ * Client for Core `POST /v1/tools/access/check`. Fail closed:
+ *  - 401/403 ⇒ `null` (the session is not valid; the route answers 401);
+ *  - unreachable, slow, any other status, or a body outside the contract
+ *    ⇒ `IdentityUnavailable` (503) — a Core that does not publish the
+ *    operation yet (404) therefore refuses every run, it does not allow it;
+ *  - `allowed` is true only when Core answered the literal `true` for the
+ *    same permission it was asked about.
+ */
+export function coreToolAccessChecker(options: CoreIdentityOptions): ToolAccessChecker {
+  const base = new URL(options.baseUrl);
+  if (base.protocol !== 'https:' && base.protocol !== 'http:') throw new Error('Core URL must be http(s)');
+  const endpoint = new URL('/v1/tools/access/check', base.origin).toString();
+  const doFetch = options.fetch ?? fetch;
+  const timeoutMs = options.timeoutMs ?? 3000;
+
+  return async (credential, request) => {
+    if (!CREDENTIAL.test(credential)) return null;
+    if (!(TOOL_PERMISSIONS as readonly string[]).includes(request.permission)) throw new Error(`unknown tool permission ${String(request.permission)}`);
+    if (request.organizationId !== undefined && !UUID.test(request.organizationId)) throw new Error('organizationId must be a uuid');
+    let response: Response;
+    try {
+      response = await doFetch(endpoint, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${credential}`,
+          accept: 'application/json',
+          'content-type': 'application/json',
+          ...(request.correlationId ? { 'x-correlation-id': request.correlationId } : {}),
+        },
+        body: JSON.stringify({ permission: request.permission, ...(request.organizationId ? { organization_id: request.organizationId } : {}) }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (error) {
+      throw new IdentityUnavailable(error instanceof Error ? error.name : 'network');
+    }
+    if (response.status === 401 || response.status === 403) {
+      await response.body?.cancel();
+      return null;
+    }
+    if (response.status !== 200) {
+      await response.body?.cancel();
+      throw new IdentityUnavailable(`tools access check status ${response.status}`);
+    }
+    let body: unknown;
+    try {
+      body = await response.json();
+    } catch {
+      throw new IdentityUnavailable('unreadable tools access check body');
+    }
+    const b = (typeof body === 'object' && body !== null && !Array.isArray(body) ? body : {}) as Record<string, unknown>;
+    if (typeof b.allowed !== 'boolean' || typeof b.principal_id !== 'string' || !UUID.test(b.principal_id) || b.permission !== request.permission) {
+      throw new IdentityUnavailable('tools access check answer does not match the core-v1 contract');
+    }
+    return { allowed: b.allowed === true, principalId: b.principal_id.toLowerCase() };
+  };
+}

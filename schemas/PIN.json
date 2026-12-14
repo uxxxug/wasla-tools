@@ -27,5 +27,31 @@
       "service"
     ],
     "note": "Not vendored (the OpenAPI file is Core's whole surface). The shape src/identity.ts validates is recorded here at the pinned commit; Core's registry check X4 fails when core-v1.yaml changes after this commit, which forces a re-review and a pin bump."
+  },
+  "consumesToolAccess": {
+    "contract": "POST /v1/tools/access/check",
+    "file": "contracts/openapi/core-v1.yaml",
+    "introducedBy": "uxxxug/wasla-core#130 (ADR 0033)",
+    "request": {
+      "required": [
+        "permission"
+      ],
+      "properties": [
+        "permission",
+        "organization_id"
+      ]
+    },
+    "response": {
+      "required": [
+        "allowed",
+        "principal_id",
+        "permission"
+      ]
+    },
+    "permissions": [
+      "tools.execute",
+      "tools.approve"
+    ],
+    "note": "Shape src/identity.ts (coreToolAccessChecker) sends and validates. `commit` above must be a Core commit that publishes this operation before this file is merged; a Core without it answers 404, which the client treats as Core unavailable (fail closed, 503), never as allowed."
   }
 }

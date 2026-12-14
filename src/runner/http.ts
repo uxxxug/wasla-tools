@@ -9,12 +9,22 @@
  * The token is compared in constant time; an unset token refuses to start,
  * because a runner reachable without a credential is an unauthenticated
  * remote code execution surface.
+ *
+ * Control endpoints (same token):
+ *  - `POST /v1/runs/:runId/cancel` aborts that run's execution (the executor
+ *    kills the child / destroys the microVM through its AbortSignal);
+ *  - `POST /v1/kill-switch` `{engaged, reason}` latches the runner: every live
+ *    execution is aborted at once and `/v1/execute` answers 423 until the
+ *    latch is released. The latch is the runner's own, so a control plane
+ *    that is down or compromised cannot keep it running past an engage; it is
+ *    in memory, and the control plane re-sends its persisted state on start;
+ *  - `GET /v1/capabilities` reports what this runner would enforce per tier.
  */
 
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { IsolationProfile, ToolManifest, ToolRecord } from '../contracts.js';
-import type { Executor } from '../orchestrator.js';
+import type { Executor, RunnerCapabilities } from '../orchestrator.js';
 
 export interface RunnerServerOptions {
   token: string;
@@ -22,7 +32,13 @@ export interface RunnerServerOptions {
   maxBodyBytes?: number;
   /** Upper bound on a requested timeout; a larger request is refused, not clamped. Default 300000. */
   maxTimeoutMs?: number;
+  /** Per-tier capability report for `GET /v1/capabilities`; the kill switch field is filled in here. */
+  capabilities?: () => Promise<Omit<RunnerCapabilities, 'killSwitch'>> | Omit<RunnerCapabilities, 'killSwitch'>;
+  /** Called after the latch changes (e.g. forward to a VM runner, `killAll` the VMM). Errors are reported, not swallowed. */
+  onKillSwitch?: (engaged: boolean, reason: string) => Promise<void> | void;
 }
+
+const RUN_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 
 function sameToken(given: string | undefined, expected: string): boolean {
   if (!given) return false;
@@ -62,11 +78,21 @@ export function createRunnerServer(options: RunnerServerOptions) {
   const limit = options.maxBodyBytes ?? 256 * 1024;
   const maxTimeoutMs = options.maxTimeoutMs ?? 300_000;
 
+  const active = new Map<string, AbortController>();
+  const latch: { engaged: boolean; reason: string | null } = { engaged: false, reason: null };
+
   const server = createServer(async (req, res) => {
-    if (req.method === 'GET' && req.url === '/healthz') {
+    const path = (req.url ?? '/').split('?')[0]!;
+    if (req.method === 'GET' && path === '/healthz') {
       return send(res, 200, { ok: true });
     }
-    if (req.method !== 'POST' || req.url !== '/v1/execute') {
+    const cancelMatch = /^\/v1\/runs\/([^/]+)\/cancel$/.exec(path);
+    const known =
+      (req.method === 'POST' && path === '/v1/execute') ||
+      (req.method === 'GET' && path === '/v1/capabilities') ||
+      (req.method === 'POST' && path === '/v1/kill-switch') ||
+      (req.method === 'POST' && cancelMatch !== null);
+    if (!known) {
       return send(res, 404, { error: 'not_found' });
     }
     const auth = req.headers.authorization;
@@ -75,8 +101,54 @@ export function createRunnerServer(options: RunnerServerOptions) {
       res.setHeader('www-authenticate', 'Bearer');
       return send(res, 401, { error: 'unauthorized' });
     }
-    if (!/^application\/json\b/i.test(req.headers['content-type'] ?? '')) {
+
+    if (req.method === 'GET' && path === '/v1/capabilities') {
+      if (!options.capabilities) return send(res, 501, { error: 'capabilities_not_reported' });
+      try {
+        const caps = await options.capabilities();
+        return send(res, 200, { ...caps, killSwitch: { ...latch } });
+      } catch (error) {
+        return send(res, 500, { error: 'capabilities_failed', message: (error as Error).message });
+      }
+    }
+
+    if (req.method !== 'GET' && !/^application\/json\b/i.test(req.headers['content-type'] ?? '')) {
       return send(res, 415, { error: 'unsupported_media_type' });
+    }
+
+    if (cancelMatch) {
+      const runId = decodeURIComponent(cancelMatch[1]!);
+      if (!RUN_ID.test(runId)) return send(res, 400, { error: 'invalid_request', message: 'invalid run id' });
+      const controller = active.get(runId);
+      if (controller) controller.abort();
+      return send(res, 202, { runId, cancelled: Boolean(controller) });
+    }
+
+    if (path === '/v1/kill-switch') {
+      let request: { engaged?: unknown; reason?: unknown };
+      try {
+        request = (await readJson(req, 4096)) as typeof request;
+      } catch {
+        return send(res, 400, { error: 'invalid_json' });
+      }
+      if (typeof request.engaged !== 'boolean' || typeof request.reason !== 'string' || request.reason.length === 0 || request.reason.length > 1000) {
+        return send(res, 400, { error: 'invalid_request', message: 'engaged (boolean) and reason (1-1000 chars) are required' });
+      }
+      latch.engaged = request.engaged;
+      latch.reason = request.engaged ? request.reason : null;
+      const aborted = request.engaged ? [...active.keys()] : [];
+      for (const id of aborted) active.get(id)?.abort();
+      let hook: string | null = null;
+      try {
+        await options.onKillSwitch?.(request.engaged, request.reason);
+      } catch (error) {
+        hook = (error as Error).message;
+      }
+      return send(res, hook ? 502 : 200, { engaged: latch.engaged, aborted, ...(hook ? { error: 'kill_switch_forward_failed', message: hook } : {}) });
+    }
+
+    if (latch.engaged) {
+      return send(res, 423, { ok: false, detail: `runner kill switch engaged (${latch.reason}); not executed`, measuredDigest: '', durationMs: 0 });
     }
     let body: {
       runId?: string;
@@ -93,7 +165,7 @@ export function createRunnerServer(options: RunnerServerOptions) {
       const code = (error as { code?: string }).code === 'PAYLOAD_TOO_LARGE' ? 413 : 400;
       return send(res, code, { error: code === 413 ? 'payload_too_large' : 'invalid_json' });
     }
-    if (!body.toolId || !body.capability || typeof body.runId !== 'string') {
+    if (!body.toolId || !body.capability || typeof body.runId !== 'string' || !RUN_ID.test(body.runId)) {
       return send(res, 400, { error: 'invalid_request', message: 'runId, toolId and capability are required' });
     }
     // The runner never trusts the caller's isolation profile for anything it
@@ -114,7 +186,12 @@ export function createRunnerServer(options: RunnerServerOptions) {
 
     // A caller that goes away cancels the run: the child is killed instead of
     // running on for a result nobody will read.
+    if (active.has(body.runId)) {
+      return send(res, 409, { ok: false, detail: `run ${body.runId} is already executing on this runner; not executed`, measuredDigest: '', durationMs: 0 });
+    }
     const controller = new AbortController();
+    active.set(body.runId, controller);
+    const runId = body.runId;
     res.on('close', () => {
       if (!res.writableFinished) controller.abort();
     });
@@ -134,8 +211,10 @@ export function createRunnerServer(options: RunnerServerOptions) {
       return send(res, 200, result);
     } catch (error) {
       return send(res, 500, { ok: false, detail: (error as Error).message, measuredDigest: '', durationMs: 0 });
+    } finally {
+      if (active.get(runId) === controller) active.delete(runId);
     }
   });
 
-  return { server };
+  return { server, killSwitch: () => ({ ...latch }), activeRuns: () => [...active.keys()] };
 }

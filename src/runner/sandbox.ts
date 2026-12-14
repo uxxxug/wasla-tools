@@ -32,7 +32,7 @@
 import { chmodSync, existsSync, lstatSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
-import type { Executor } from '../orchestrator.js';
+import type { Executor, RunnerCapabilities } from '../orchestrator.js';
 import { blockDevicesFor, createRunCgroup, DEFAULT_IO_LIMITS, probeCgroupParent, type CgroupProbe, type IoLimits, type RunCgroup } from './cgroup.js';
 import { MIB, measureBaselines } from './rlimit.js';
 import { parseAllowlist, RELAY_PORT, RELAY_SOURCE, startEgressProxy, type EgressProxy, type EgressRule } from './egress.js';
@@ -359,6 +359,39 @@ export interface SandboxExecutor extends Executor {
    * entry point awaits it before listening (fail closed).
    */
   ready: Promise<void>;
+  /** What this sandbox would enforce per tier on this host (no tool is started to answer). */
+  capabilities(): Promise<Omit<RunnerCapabilities, 'killSwitch'>>;
+}
+
+/** Per-tier report for a namespace sandbox, from the same probes the launcher refuses on. */
+export function sandboxCapabilities(input: {
+  production: boolean;
+  seccomp: boolean;
+  cgroup: CgroupProbe;
+  requireVmForCritical: boolean;
+  egress: boolean;
+  ioRequired: boolean;
+}): Omit<RunnerCapabilities, 'killSwitch'> {
+  const tiers = {} as RunnerCapabilities['tiers'];
+  for (const risk of ['low', 'medium', 'high', 'critical'] as const) {
+    const required = requirementFor(risk, { production: input.production });
+    let reason: string | undefined;
+    if (required.level === 'vm' && input.requireVmForCritical) reason = 'critical-risk tools require a VM runner; the namespace sandbox never runs them';
+    else if (required.seccomp && !input.seccomp) reason = `no seccomp profile for ${process.arch}`;
+    else if (required.cgroup && !input.cgroup.ok) reason = `${risk} requires cgroup v2 limits: ${(input.cgroup as { reason: string }).reason}`;
+    tiers[risk] = reason ? { runs: false, boundary: null, reason } : { runs: true, boundary: 'namespace-sandbox' };
+  }
+  return {
+    runner: 'bwrap-sandbox',
+    production: input.production,
+    tiers,
+    details: {
+      seccomp: input.seccomp,
+      cgroup: input.cgroup.ok ? { ok: true, io: input.cgroup.io.ok } : { ok: false, reason: input.cgroup.reason },
+      ioLimitsRequired: input.ioRequired,
+      egressProxy: input.egress,
+    },
+  };
 }
 
 export function createSandboxRunner(options: SandboxRunnerOptions): SandboxExecutor {
@@ -387,5 +420,14 @@ export function createSandboxRunner(options: SandboxRunnerOptions): SandboxExecu
   // an unhandled rejection; runs and `ready` still see the failure.
   ready.catch(() => undefined);
   const executor = createLocalRunner({ ...options, launcher: bwrapLauncher({ ...options, cgroupProbe, dataBaselineMb }) });
-  return Object.assign(executor, { ready });
+  const capabilities = async (): Promise<Omit<RunnerCapabilities, 'killSwitch'>> =>
+    sandboxCapabilities({
+      production: Boolean(options.production),
+      seccomp: Boolean(seccompProfile()),
+      cgroup: cgroupProbe,
+      requireVmForCritical: options.requireVmForCritical ?? true,
+      egress: Boolean(options.egress?.enabled),
+      ioRequired: Boolean(options.io?.required),
+    });
+  return Object.assign(executor, { ready, capabilities });
 }
