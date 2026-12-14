@@ -117,7 +117,16 @@ export class EvidenceLedger {
   }
 
   append(input: AppendInput): EvidenceRecord {
-    const payload = input.payload ?? {};
+    return this.commit(this.prepare(input));
+  }
+
+  /**
+   * Validates and builds the record `append` would add (id, hash, link to
+   * the current tail) without adding it. The server audits exactly this
+   * record first and then calls `commit` (write-ahead).
+   */
+  prepare(input: AppendInput): EvidenceRecord {
+    const payload = structuredClone(input.payload ?? {});
     assertNoSecrets(payload);
     const prev = this.records.at(-1) ?? null;
     const body = {
@@ -130,7 +139,14 @@ export class EvidenceLedger {
       payload,
     };
     const hash = createHash('sha256').update(canonical(body)).update(prev?.hash ?? '').digest('hex');
-    const record: EvidenceRecord = { id: `ev-${randomUUID()}`, ...body, hash, prevHash: prev?.hash ?? null };
+    return { id: `ev-${randomUUID()}`, ...body, hash, prevHash: prev?.hash ?? null };
+  }
+
+  /** Adds a prepared record. Refuses one prepared against an older tail (it would break the chain). */
+  commit(record: EvidenceRecord): EvidenceRecord {
+    const tail = this.records.at(-1)?.hash ?? null;
+    if (record.prevHash !== tail) throw new EvidenceError(`record ${record.id} was prepared against another chain tail`, 'CHAIN_BROKEN');
+    if (this.byId.has(record.id)) throw new EvidenceError(`duplicate evidence id ${record.id}`, 'CHAIN_BROKEN');
     this.records.push(record);
     this.byId.set(record.id, record);
     this.options.onChange?.();

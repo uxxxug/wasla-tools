@@ -17,6 +17,7 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, re
 import { dirname } from 'node:path';
 import type { ToolRecord } from './contracts.js';
 import type { EvidenceRecord } from './evidence.js';
+import type { ApprovalRecord, KillSwitchState } from './control.js';
 
 export interface PlaneSnapshot {
   /** Bumped when the on-disk shape changes; an unknown version is refused. */
@@ -24,6 +25,20 @@ export interface PlaneSnapshot {
   savedAt: string;
   evidence: EvidenceRecord[];
   records: ToolRecord[];
+  /** Kill switch and approvals (`control.ts`). Absent in snapshots written before they existed: kill switch off, no approvals. */
+  control?: { killSwitch: KillSwitchState; approvals: ApprovalRecord[] };
+  /**
+   * The audit log position this state includes: every audited change with
+   * `seq <= audit.seq` is in this snapshot, none after it is. Start-up
+   * recovery compares it with the log (`server.ts`). Absent in older snapshots.
+   */
+  audit?: { seq: number; head: string };
+  /**
+   * Audit outbox: entries for things that already happened (a run that
+   * finished, a kill switch that was engaged) whose append failed. Flushed,
+   * in order, before the next entry and on start.
+   */
+  pendingAudit?: Array<Record<string, unknown>>;
 }
 
 export class StoreError extends Error {
@@ -48,7 +63,11 @@ function isSnapshot(value: unknown): value is PlaneSnapshot {
 }
 
 export class SnapshotStore {
-  constructor(private readonly file: string) {}
+  /** `beforeSave` is a fault-injection hook (tests): throwing from it is a failed write. */
+  constructor(
+    private readonly file: string,
+    private readonly beforeSave?: () => void,
+  ) {}
 
   /** Returns `null` only when the file does not exist; a corrupt file throws. */
   load(): PlaneSnapshot | null {
@@ -70,6 +89,7 @@ export class SnapshotStore {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const tmp = `${this.file}.tmp-${process.pid}-${Date.now()}`;
     try {
+      this.beforeSave?.();
       const fd = openSync(tmp, 'w', 0o600);
       try {
         writeSync(fd, payload);

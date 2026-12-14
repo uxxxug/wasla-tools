@@ -89,6 +89,24 @@ export class ToolRegistry {
    * record is inserted, so a refused manifest leaves no half-registered state.
    */
   register(manifest: ToolManifest): ToolRecord {
+    this.checkRegister(manifest);
+    const record: ToolRecord = {
+      manifest,
+      state: 'discovered',
+      evidenceIds: [],
+      history: [],
+    };
+    this.records.set(manifest.id, record);
+    this.options.onChange?.();
+    return record;
+  }
+
+  /**
+   * Throws exactly what `register` would throw, and changes nothing. The
+   * server calls it before writing the audit entry, so a refused manifest is
+   * audited as refused and an accepted one is audited before it exists.
+   */
+  checkRegister(manifest: ToolManifest): void {
     const problems = (() => {
       try {
         validateManifest(manifest);
@@ -103,15 +121,6 @@ export class ToolRegistry {
     if (this.records.has(manifest.id)) {
       throw new RegistryError(`tool ${manifest.id} is already registered`, 'DUPLICATE_ID');
     }
-    const record: ToolRecord = {
-      manifest,
-      state: 'discovered',
-      evidenceIds: [],
-      history: [],
-    };
-    this.records.set(manifest.id, record);
-    this.options.onChange?.();
-    return record;
   }
 
   /**
@@ -160,6 +169,25 @@ export class ToolRegistry {
     at?: string;
     scan?: ScanReport;
   }): ToolRecord {
+    const { record, evidence } = this.checkTransition(input);
+    const from = record.state;
+    record.state = input.to;
+    record.evidenceIds.push(evidence.id);
+    record.history.push({
+      at: input.at ?? new Date().toISOString(),
+      from,
+      to: input.to,
+      evidenceId: evidence.id,
+      actor: input.actor,
+    });
+    if (input.scan) record.scan = input.scan;
+    if (input.to === 'rejected') record.scan = input.scan ?? record.scan;
+    this.options.onChange?.();
+    return record;
+  }
+
+  /** Throws exactly what `transition` would throw, and changes nothing (see `checkRegister`). */
+  checkTransition(input: { id: string; to: ToolState; evidenceId: string; actor: string }): { record: ToolRecord; evidence: ReturnType<EvidenceLedger['get']> } {
     const record = this.get(input.id);
     const allowed = TRANSITIONS[record.state][input.to];
     if (!allowed) {
@@ -214,21 +242,7 @@ export class ToolRegistry {
         'EVIDENCE_REQUIRED',
       );
     }
-
-    const from = record.state;
-    record.state = input.to;
-    record.evidenceIds.push(evidence.id);
-    record.history.push({
-      at: input.at ?? new Date().toISOString(),
-      from,
-      to: input.to,
-      evidenceId: evidence.id,
-      actor: input.actor,
-    });
-    if (input.scan) record.scan = input.scan;
-    if (input.to === 'rejected') record.scan = input.scan ?? record.scan;
-    this.options.onChange?.();
-    return record;
+    return { record, evidence };
   }
 
   /**

@@ -7,17 +7,88 @@
  * facts and enforcement attestation unchanged; it never upgrades a failure.
  */
 
-import type { ExecutorResult, Executor } from '../orchestrator.js';
+import type { ExecutorResult, Executor, RunnerCapabilities } from '../orchestrator.js';
 
 export interface RunnerClientOptions {
   url: string;
   token?: string;
   /** Fallback detail when no URL is configured. */
   unconfigured?: string;
+  /** Timeout for control calls (cancel, kill switch, capabilities). Default 3000 ms. */
+  controlTimeoutMs?: number;
 }
 
-export function runnerClient(options: RunnerClientOptions): Executor {
+const RISKS = ['low', 'medium', 'high', 'critical'] as const;
+
+/** Validates a runner's capability report; anything outside the shape is an error, never a partial answer. */
+export function parseRunnerCapabilities(body: unknown): RunnerCapabilities {
+  const b = (typeof body === 'object' && body !== null ? body : {}) as Record<string, unknown>;
+  const tiers = (typeof b.tiers === 'object' && b.tiers !== null ? b.tiers : null) as Record<string, Record<string, unknown>> | null;
+  const kill = (typeof b.killSwitch === 'object' && b.killSwitch !== null ? b.killSwitch : null) as Record<string, unknown> | null;
+  if (typeof b.runner !== 'string' || typeof b.production !== 'boolean' || !tiers || !kill || typeof kill.engaged !== 'boolean') {
+    throw new Error('runner capabilities do not match the expected shape');
+  }
+  const out = {} as RunnerCapabilities['tiers'];
+  for (const risk of RISKS) {
+    const t = tiers[risk];
+    if (!t || typeof t.runs !== 'boolean' || !['none', 'namespace-sandbox', 'vm', null].includes(t.boundary as never)) {
+      throw new Error(`runner capabilities for ${risk} do not match the expected shape`);
+    }
+    out[risk] = { runs: t.runs, boundary: t.boundary as RunnerCapabilities['tiers'][typeof risk]['boundary'], ...(typeof t.reason === 'string' ? { reason: t.reason } : {}) };
+  }
   return {
+    runner: b.runner,
+    production: b.production,
+    killSwitch: { engaged: kill.engaged, reason: typeof kill.reason === 'string' ? kill.reason : null },
+    tiers: out,
+    ...(typeof b.details === 'object' && b.details !== null ? { details: b.details as Record<string, unknown> } : {}),
+  };
+}
+
+export function runnerClient(options: RunnerClientOptions): Required<Executor> {
+  const controlTimeout = options.controlTimeoutMs ?? 3000;
+  const headers = {
+    'content-type': 'application/json',
+    ...(options.token ? { authorization: `Bearer ${options.token}` } : {}),
+  };
+  return {
+    async cancel(runId: string): Promise<boolean> {
+      if (!options.url) return false;
+      const response = await fetch(`${options.url}/v1/runs/${encodeURIComponent(runId)}/cancel`, {
+        method: 'POST',
+        headers,
+        body: '{}',
+        signal: AbortSignal.timeout(controlTimeout),
+      });
+      const body = (await response.json().catch(() => ({}))) as { cancelled?: unknown };
+      return response.status === 202 && body.cancelled === true;
+    },
+    async killSwitch(engaged: boolean, reason: string): Promise<void> {
+      if (!options.url) throw new Error(options.unconfigured ?? 'no runner configured');
+      const response = await fetch(`${options.url}/v1/kill-switch`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ engaged, reason }),
+        signal: AbortSignal.timeout(controlTimeout),
+      });
+      const body = (await response.json().catch(() => ({}))) as { engaged?: unknown; message?: unknown };
+      if (response.status !== 200 || body.engaged !== engaged) {
+        throw new Error(`runner kill switch answered ${response.status}${typeof body.message === 'string' ? `: ${body.message}` : ''}`);
+      }
+    },
+    async capabilities(): Promise<RunnerCapabilities> {
+      if (!options.url) throw new Error(options.unconfigured ?? 'no runner configured');
+      const response = await fetch(`${options.url}/v1/capabilities`, {
+        method: 'GET',
+        headers: options.token ? { authorization: `Bearer ${options.token}` } : {},
+        signal: AbortSignal.timeout(controlTimeout),
+      });
+      if (response.status !== 200) {
+        await response.body?.cancel();
+        throw new Error(`runner capabilities answered ${response.status}`);
+      }
+      return parseRunnerCapabilities(await response.json());
+    },
     async execute({ runId, tool, isolation, capability, input, timeoutMs, signal, correlationId }): Promise<ExecutorResult> {
       const started = Date.now();
       if (!options.url) {

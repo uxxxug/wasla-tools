@@ -98,7 +98,17 @@ export function vmRunnerFromEnv(env: NodeJS.ProcessEnv = process.env) {
     egress: { enabled: env.RUNNER_VM_EGRESS === '1' },
   });
   if (production && !env.RUNNER_VM_CGROUP_PARENT) throw new Error('vm runner refused to start: RUNNER_VM_CGROUP_PARENT is required in production');
-  const { server } = createRunnerServer({ token, executor: createVMExecutor({ backend, image }) });
+  const executor = createVMExecutor({ backend, image });
+  const { server } = createRunnerServer({
+    token,
+    executor,
+    capabilities: async () => ({ ...(await executor.capabilities()), production }),
+    // Engaging SIGKILLs every live microVM (and its cgroup) at once, in
+    // addition to aborting each tracked execution.
+    onKillSwitch: (engaged: boolean) => {
+      if (engaged) backend.killAll();
+    },
+  });
   return { server, backend, capability, production };
 }
 

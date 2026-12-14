@@ -196,7 +196,9 @@ export type RunStatus =
   | 'verified'
   | 'failed'
   | 'blocked'
-  | 'unresolved';
+  | 'unresolved'
+  /** Stopped by `POST /v1/runs/:id/cancel` or by the kill switch; never verified. */
+  | 'cancelled';
 
 export interface StepRun {
   index: number;
@@ -206,7 +208,7 @@ export interface StepRun {
     toolId: string;
     startedAt: string;
     endedAt: string;
-    outcome: 'completed' | 'failed' | 'timeout' | 'invalid-output' | 'refused';
+    outcome: 'completed' | 'failed' | 'timeout' | 'invalid-output' | 'refused' | 'cancelled';
     detail: string;
   }>;
   output?: unknown;
@@ -228,4 +230,8 @@ export interface RunRecord {
   initiator?: RunInitiator;
   /** Trace id of the request that started the run (Core's `x-correlation-id` rule); forwarded to the runner and recorded in evidence. */
   correlationId?: string;
+  /** Set when the run was asked to stop: by whom (Core principal id or plane credential role), why, and when. */
+  cancellation?: { requestedAt: string; by: string; reason: string; killSwitch: boolean };
+  /** Approvals this run used (`control.ts`), in the order they were first used. */
+  approvals?: string[];
 }
