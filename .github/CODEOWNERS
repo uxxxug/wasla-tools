@@ -1,0 +1,4 @@
+# Sole approved independent reviewer for every path (owner directive 2026-12-15, §3 and §11).
+# With require_code_owner_review in the main ruleset, only an approval from this account
+# satisfies the review requirement. Do not add other owners without an owner decision.
+* @xuuux-voox
