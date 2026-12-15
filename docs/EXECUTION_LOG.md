@@ -3,6 +3,18 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-16 — Risk register ids are unique and gated
+
+- Audit of `main` 31e24cac: `docs/RISK_REGISTER.md` had two `T-5` rows (line 6, guest memory
+  livelock, closed; line 10, `mksquashfs` reproducibility, open), both added by PR #20
+  (c905022). "T-5 closed" was ambiguous.
+- Fix: the `mksquashfs` row is renumbered `T-12` with a note of its former id; content
+  unchanged. `scripts/check-docs.mjs` now fails on a duplicate or malformed risk id, a row
+  without 6 columns, or a row with no owner/status.
+- Tests: `tests/check-docs.test.ts` (3) runs the gate on a copy of the docs: passes the
+  repository register, refuses a duplicated id, a missing status and a malformed id. The
+  gate on the unfixed register fails with `duplicate risk id T-5 (first at line 6)`.
+
 ## 2026-12-15 — Review governance: `@xuuux-voox` is the sole code owner
 
 - Fact: `main` had no `CODEOWNERS` in `/`, `.github/` or `docs/`, so the ruleset's
