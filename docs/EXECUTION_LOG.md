@@ -3,6 +3,15 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-15 — Review governance: `@xuuux-voox` is the sole code owner
+
+- Fact: `main` had no `CODEOWNERS` in `/`, `.github/` or `docs/`, so the ruleset's
+  `require_code_owner_review` had nothing to enforce and any collaborator's approval counted.
+- Change: `.github/CODEOWNERS` with the single rule `* @xuuux-voox` (owner directive
+  2026-12-15 §3/§11). No ruleset change. Limit: admin collaborators can still edit rulesets;
+  reducing permissions is an owner decision.
+- Verify after merge: `GET /repos/waslah-app/tools/codeowners/errors` is empty.
+
 ## 2026-12-13 — Approval ⇄ inputs binding and write-ahead audit (on PR #22)
 
 - Review of PR #22 head 53132d4: `ApprovalRecord.inputsDigest` was stored but never
