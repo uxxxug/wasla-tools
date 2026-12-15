@@ -3,6 +3,23 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-15 — Evidence hash v2 binds the record id (F-18, partial)
+
+- Audit of `main` d79e6b3f: `src/evidence.ts` hashed `canonical(body) ‖ prevHash` with a body
+  that omitted `id`, while the class comment claimed any edit was detectable. Swapping the ids
+  of two records passed `verify()` (pinned as a v1 regression test).
+- Fix: `hashVersion: 2` on every new record; v2 = `sha256("wasla-evidence-v2\n" ‖
+  canonical({id, ...body}) ‖ prevHash)`. Compatible migration: an existing v1 chain still
+  restores and new records continue it as v2; a v1 record after a v2 record, a stripped
+  version and an unknown version are refused. No rewrite of stored chains.
+- Tests: `tests/evidence-chain-v2.test.ts` (12): id swap, single id rename, field edit,
+  reorder, downgrade, unknown version, migration, documented formula, and a test that pins
+  what is **still not** detected (a full consistent rewrite). Mutation: removing the id from
+  the v2 hash fails 3 tests. Local (Node 26.15.0): 334 passed, 73 skipped; 3 files fail on
+  this host exactly as on `main` (RLIMIT_DATA / namespaces in the audit sandbox).
+- Still open: T-8 / F-18 need an anchor of the chain head off the host or an HMAC key held
+  off the host. Owner decision; no provider chosen, no key on the host.
+
 ## 2026-12-13 — Approval ⇄ inputs binding and write-ahead audit (on PR #22)
 
 - Review of PR #22 head 53132d4: `ApprovalRecord.inputsDigest` was stored but never
