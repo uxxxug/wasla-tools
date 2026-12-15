@@ -355,6 +355,21 @@ export function createToolPlane(options: ServerOptions) {
     }
   }
 
+  /**
+   * Every entry with `seq > after`, paging past `AuditLog.list`'s cap of 1000.
+   * Recovery must see the whole tail: an engage audited 1001 entries after the
+   * state mark must still be re-applied (stopping is the safe side).
+   */
+  function entriesAfter(after: number): AuditEntry[] {
+    const out: AuditEntry[] = [];
+    for (let cursor = after; ; ) {
+      const page = audit.list({ after: cursor, limit: 1000 });
+      out.push(...page);
+      if (page.length < 1000) return out;
+      cursor = page[page.length - 1]!.seq;
+    }
+  }
+
   // ------------------------------------------------------------- recovery
   {
     const mark = snapshot?.audit;
@@ -368,14 +383,14 @@ export function createToolPlane(options: ServerOptions) {
     }
     // No mark: a snapshot from before marks existed (nothing to compare), or no snapshot at all (nothing was ever durable).
     const from = mark ? mark.seq : snapshot ? audit.length : 0;
-    const notApplied = audit.list({ after: from, limit: 1000 }).filter((entry) => entry.outcome === 'accepted' && STATE_CHANGING.has(entry.action));
+    const notApplied = entriesAfter(from).filter((entry) => entry.outcome === 'accepted' && STATE_CHANGING.has(entry.action));
     let recovered = false;
     if (audit.recovery.tornTail) {
       record({ action: 'audit.recovered', outcome: 'completed', actor: { kind: 'system' }, subject: 'audit-log', detail: { kind: 'torn-tail', ...audit.recovery.tornTail } });
       recovered = true;
     }
     // Outbox entries already in the log (appended, then a crash before state.json dropped them) are not appended twice.
-    const seenOutbox = new Set(audit.list({ after: 0, limit: 1000 }).map((entry) => (entry.detail as { outboxId?: unknown } | undefined)?.outboxId).filter(Boolean));
+    const seenOutbox = new Set(entriesAfter(0).map((entry) => (entry.detail as { outboxId?: unknown } | undefined)?.outboxId).filter(Boolean));
     for (let i = pendingAudit.length - 1; i >= 0; i -= 1) {
       if (seenOutbox.has((pendingAudit[i]!.detail as { outboxId?: unknown } | undefined)?.outboxId)) pendingAudit.splice(i, 1);
     }

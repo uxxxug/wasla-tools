@@ -3,6 +3,19 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-16 — Start-up recovery reads the whole audit tail
+
+- Audit of `main` 31e24cac: recovery in `src/server.ts` read the entries after the state mark
+  with `audit.list({ after: from, limit: 1000 })`, and `AuditLog.list` caps `limit` at 1000
+  (`src/audit.ts`). Refused decisions do not write `state.json`, so 1000 of them between the
+  mark and a kill-switch engage whose state write failed hid the engage: the plane restarted
+  with the kill switch **released** (fail open). The outbox de-duplication had the same cap
+  (from entry 0), so an outbox replay on a log longer than 1000 entries could append twice.
+- Fix: recovery pages through every entry after the mark (`entriesAfter`).
+- Tests: `tests/audit-durability.test.ts` — "an engage more than 1000 entries after the state
+  mark is still re-applied on restart". Fails on `main` (restarted released), passes with the
+  fix. The outbox de-duplication uses the same helper; no separate test.
+
 ## 2026-12-15 — Review governance: `@xuuux-voox` is the sole code owner
 
 - Fact: `main` had no `CODEOWNERS` in `/`, `.github/` or `docs/`, so the ruleset's

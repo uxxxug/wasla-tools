@@ -297,6 +297,27 @@ describe('write-ahead audit over HTTP: no state change without a durable entry',
     expect(again.plane.killSwitch.state()).toMatchObject({ engaged: true, reason: expect.stringMatching(/recovered: engage audited at entry \d+/) });
   });
 
+  it('an engage more than 1000 entries after the state mark is still re-applied on restart', async () => {
+    // Recovery used audit.list({ after, limit: 1000 }), which is capped at 1000:
+    // refused decisions do not write state.json, so 1000 of them between the
+    // mark and an engage hid the engage and the plane restarted released.
+    const dir = mkdtempSync(join(tmpdir(), 'plane-'));
+    const snap = { fail: false };
+    const p = await planeWith(dir, null, snap);
+    await p.call('/v1/kill-switch', { body: { engaged: false, reason: 'noop' }, as: bob }); // writes a first snapshot (the mark)
+    for (let i = 0; i < 1000; i += 1) {
+      p.plane.audit.append({ action: 'run.refused', outcome: 'refused', actor: { kind: 'admin-token' }, subject: `plan-${i}`, detail: { code: 'NO_SUCH_PLAN' } });
+    }
+    snap.fail = true;
+    const r = await p.call('/v1/kill-switch', { body: { engaged: true, reason: 'stop now' } });
+    expect(r.status).toBe(200);
+    expect(r.body.durable).toBe(false);
+    await stop();
+    snap.fail = false;
+    const again = await planeWith(dir);
+    expect(again.plane.killSwitch.state()).toMatchObject({ engaged: true, reason: expect.stringMatching(/recovered: engage audited at entry \d+/) });
+  });
+
   it('approval consumption is audited before it is used; if the log fails the tool does not run', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'plane-'));
     const faults = faultyFs();
