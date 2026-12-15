@@ -3,6 +3,19 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-16 — Malformed request target no longer kills the plane or the runner
+
+- Audit of `main` 31e24cac: `src/server.ts` built `new URL(req.url ?? '/', 'http://localhost')`
+  before its `try`, and `src/runner/http.ts` called `decodeURIComponent` on the cancel path
+  unguarded. Both handlers are `async`, so the throw became an unhandled rejection and Node
+  terminated the process. Reproduced: one unauthenticated `GET http://a:99999/ HTTP/1.1`
+  stopped the control plane (`TypeError: Invalid URL`, `ERR_INVALID_URL`); one authenticated
+  `POST /v1/runs/%E0%A4%A/cancel` stopped the runner and every run on it (`URIError`).
+- Fix: both parse steps answer 400 instead of throwing.
+- Tests: `tests/http-malformed-target.test.ts` (2) sends the raw requests, asserts a 400, a
+  following `/healthz` 200 and no unhandled rejection. Mutation: reverting either source
+  change makes its test fail (request unanswered).
+
 ## 2026-12-15 — Review governance: `@xuuux-voox` is the sole code owner
 
 - Fact: `main` had no `CODEOWNERS` in `/`, `.github/` or `docs/`, so the ruleset's

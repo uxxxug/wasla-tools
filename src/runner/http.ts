@@ -117,7 +117,14 @@ export function createRunnerServer(options: RunnerServerOptions) {
     }
 
     if (cancelMatch) {
-      const runId = decodeURIComponent(cancelMatch[1]!);
+      let runId: string;
+      try {
+        runId = decodeURIComponent(cancelMatch[1]!);
+      } catch {
+        // A malformed escape (`%E0%A4%A`) used to throw out of this async
+        // handler as an unhandled rejection and kill the runner process.
+        return send(res, 400, { error: 'invalid_request', message: 'invalid run id' });
+      }
       if (!RUN_ID.test(runId)) return send(res, 400, { error: 'invalid_request', message: 'invalid run id' });
       const controller = active.get(runId);
       if (controller) controller.abort();

@@ -664,7 +664,16 @@ export function createToolPlane(options: ServerOptions) {
   }
 
   const server = createServer(async (req, res) => {
-    const url = new URL(req.url ?? '/', 'http://localhost');
+    // Parsed inside the try: an absolute-form request target the WHATWG URL
+    // parser rejects (e.g. `GET http://a:99999/`) used to throw out of this
+    // async handler as an unhandled rejection and kill the process before
+    // authentication.
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', 'http://localhost');
+    } catch {
+      return json(res, 400, { error: 'bad_request', message: 'invalid request target' });
+    }
     const path = url.pathname;
     try {
       if (req.method === 'GET' && path === '/healthz') {
