@@ -53,6 +53,11 @@ export function correlationIdOf(value: string | string[] | undefined): string | 
   return /^[A-Za-z0-9._:-]{1,128}$/.test(value) ? value : undefined;
 }
 
+/** A JSON object (not `null`, not an array, not a scalar). */
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function send(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(payload) });
@@ -81,7 +86,7 @@ export function createRunnerServer(options: RunnerServerOptions) {
   const active = new Map<string, AbortController>();
   const latch: { engaged: boolean; reason: string | null } = { engaged: false, reason: null };
 
-  const server = createServer(async (req, res) => {
+  const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const path = (req.url ?? '/').split('?')[0]!;
     if (req.method === 'GET' && path === '/healthz') {
       return send(res, 200, { ok: true });
@@ -117,7 +122,14 @@ export function createRunnerServer(options: RunnerServerOptions) {
     }
 
     if (cancelMatch) {
-      const runId = decodeURIComponent(cancelMatch[1]!);
+      let runId: string;
+      try {
+        runId = decodeURIComponent(cancelMatch[1]!);
+      } catch {
+        // A malformed escape (`%E0%A4%A`) used to throw out of this async
+        // handler as an unhandled rejection and kill the runner process.
+        return send(res, 400, { error: 'invalid_request', message: 'invalid run id' });
+      }
       if (!RUN_ID.test(runId)) return send(res, 400, { error: 'invalid_request', message: 'invalid run id' });
       const controller = active.get(runId);
       if (controller) controller.abort();
@@ -131,6 +143,9 @@ export function createRunnerServer(options: RunnerServerOptions) {
       } catch {
         return send(res, 400, { error: 'invalid_json' });
       }
+      // `null`, an array or a scalar is valid JSON but not a request object;
+      // reading `.engaged` off `null` used to throw out of this handler.
+      if (!isObject(request)) return send(res, 400, { error: 'invalid_request', message: 'body must be a JSON object' });
       if (typeof request.engaged !== 'boolean' || typeof request.reason !== 'string' || request.reason.length === 0 || request.reason.length > 1000) {
         return send(res, 400, { error: 'invalid_request', message: 'engaged (boolean) and reason (1-1000 chars) are required' });
       }
@@ -165,6 +180,7 @@ export function createRunnerServer(options: RunnerServerOptions) {
       const code = (error as { code?: string }).code === 'PAYLOAD_TOO_LARGE' ? 413 : 400;
       return send(res, code, { error: code === 413 ? 'payload_too_large' : 'invalid_json' });
     }
+    if (!isObject(body)) return send(res, 400, { error: 'invalid_request', message: 'body must be a JSON object' });
     if (!body.toolId || !body.capability || typeof body.runId !== 'string' || !RUN_ID.test(body.runId)) {
       return send(res, 400, { error: 'invalid_request', message: 'runId, toolId and capability are required' });
     }
@@ -214,6 +230,22 @@ export function createRunnerServer(options: RunnerServerOptions) {
     } finally {
       if (active.get(runId) === controller) active.delete(runId);
     }
+  };
+
+  // Last line of defence: the handler is async, so anything it throws would
+  // otherwise be an unhandled rejection, which terminates the runner and,
+  // with it, every run (`--die-with-parent`). Answer 500 instead and keep
+  // serving; if a reply was already started, drop only this connection.
+  const server = createServer((req, res) => {
+    handle(req, res).catch((error: unknown) => {
+      process.stderr.write(`${JSON.stringify({ msg: 'runner request handler failed', error: (error as Error)?.message ?? String(error) })}\n`);
+      try {
+        if (res.headersSent) res.destroy();
+        else send(res, 500, { error: 'internal_error' });
+      } catch {
+        res.destroy();
+      }
+    });
   });
 
   return { server, killSwitch: () => ({ ...latch }), activeRuns: () => [...active.keys()] };
