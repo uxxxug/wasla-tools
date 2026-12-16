@@ -318,6 +318,35 @@ describe('write-ahead audit over HTTP: no state change without a durable entry',
     expect(again.plane.killSwitch.state()).toMatchObject({ engaged: true, reason: expect.stringMatching(/recovered: engage audited at entry \d+/) });
   });
 
+  it('an outbox entry already in the log after entry 1000 is not appended again on restart', async () => {
+    // The outbox de-duplication read audit.list({ after: 0, limit: 1000 }):
+    // an outbox entry that reached the log beyond entry 1000 (then a crash
+    // before state.json dropped it) was not seen and was appended twice.
+    const dir = mkdtempSync(join(tmpdir(), 'plane-'));
+    const p = await planeWith(dir);
+    await p.call('/v1/kill-switch', { body: { engaged: true, reason: 'drill' }, as: bob }); // first snapshot
+    await p.call('/v1/kill-switch', { body: { engaged: false, reason: 'drill over' }, as: bob });
+    expect(existsSync(join(dir, 'state.json'))).toBe(true);
+    await stop();
+    const file = join(dir, 'audit.log');
+    const log = new AuditLog({ file });
+    for (let i = 0; i < 1000; i += 1) {
+      log.append({ action: 'run.refused', outcome: 'refused', actor: { kind: 'admin-token' }, subject: `plan-${i}`, detail: { code: 'NO_SUCH_PLAN' } });
+    }
+    const queued = { action: 'run.finished' as const, outcome: 'failed' as const, actor: { kind: 'system' as const }, subject: 'run-x', detail: { status: 'failed', outboxId: 'outbox-beyond-1000' } };
+    log.append(queued);
+    expect(log.length).toBeGreaterThan(1000);
+    // state.json still holds the entry in its outbox: the crash came before the state write.
+    const statePath = join(dir, 'state.json');
+    const state = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
+    writeFileSync(statePath, JSON.stringify({ ...state, pendingAudit: [queued] }));
+    const again = await planeWith(dir);
+    const copies = again.plane.audit.list({ after: 0, limit: 1000 }).concat(again.plane.audit.list({ after: 1000, limit: 1000 }))
+      .filter((entry) => (entry.detail as { outboxId?: unknown } | undefined)?.outboxId === 'outbox-beyond-1000');
+    expect(copies).toHaveLength(1);
+    expect(again.plane.audit.verify().ok).toBe(true);
+  });
+
   it('approval consumption is audited before it is used; if the log fails the tool does not run', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'plane-'));
     const faults = faultyFs();
