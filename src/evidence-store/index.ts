@@ -1,8 +1,8 @@
 /**
  * Evidence storage entry point: object builders for the two things the plane
  * must keep (evidence records and audit segments) and the environment
- * loader. Nothing here is wired into `server.ts` yet; see
- * `docs/EVIDENCE_STORAGE.md` §7.
+ * loader, plus the restore helpers. `server.ts` wires the store through
+ * `replicator.ts`; see `docs/EVIDENCE_STORAGE.md` §7.
  */
 
 import { relative, isAbsolute } from 'node:path';
@@ -16,7 +16,9 @@ import { S3ObjectLockDestination } from './s3-destination.js';
 
 export * from './contracts.js';
 export { DualEvidenceStore } from './dual-store.js';
-export type { DestinationStatus, StoreOutcome, VerifyOutcome, RetryPolicy, OutcomeState } from './dual-store.js';
+export type { DestinationStatus, StoreOutcome, VerifyOutcome, RetryPolicy, OutcomeState, ObjectLabel } from './dual-store.js';
+export { EvidenceReplicator } from './replicator.js';
+export type { ReplicatorOptions, ReplicatorFinding, TickReport, AnchorCheck } from './replicator.js';
 export { FsEvidenceDestination } from './fs-destination.js';
 export { S3ObjectLockDestination } from './s3-destination.js';
 export { retentionFromEnv, validateRetention } from './retention.js';
@@ -41,6 +43,52 @@ export function auditSegmentObject(entries: readonly AuditEntry[]): EvidenceObje
   }
   const body = entries.map((e) => canonical(e)).join('\n') + '\n';
   return evidenceObject(Buffer.from(body, 'utf8'), 'audit-segment', 'application/x-ndjson');
+}
+
+/** Parses an audit segment object back into entries; throws when it is not a contiguous chain. */
+export function auditEntriesFromSegment(bytes: Uint8Array): AuditEntry[] {
+  const lines = Buffer.from(bytes).toString('utf8').split('\n').filter((line) => line.length > 0);
+  const entries = lines.map((line, index) => {
+    try {
+      return JSON.parse(line) as AuditEntry;
+    } catch {
+      throw new EvidenceStoreError(`audit segment line ${index + 1} is not JSON`, 'INVALID_OBJECT');
+    }
+  });
+  auditSegmentObject(entries); // contiguity check
+  return entries;
+}
+
+/**
+ * Restore: orders evidence records read back from a destination into one
+ * chain (genesis first, each `prevHash` the previous `hash`). Refuses a
+ * fork (two records after one), a gap (a record whose predecessor is not
+ * there) and duplicates, so a partial or altered set cannot be restored as
+ * if it were whole. The caller then hands the result to `EvidenceLedger`,
+ * which recomputes every hash.
+ */
+export function ledgerRecordsFromObjects(objects: readonly Uint8Array[]): EvidenceRecord[] {
+  const byPrev = new Map<string, EvidenceRecord>();
+  const ids = new Set<string>();
+  for (const bytes of objects) {
+    const record = JSON.parse(Buffer.from(bytes).toString('utf8')) as EvidenceRecord;
+    if (ids.has(record.id)) throw new EvidenceStoreError(`duplicate evidence record ${record.id}`, 'INVALID_OBJECT');
+    ids.add(record.id);
+    const key = record.prevHash ?? '';
+    if (byPrev.has(key)) throw new EvidenceStoreError(`evidence chain forks after ${key || 'genesis'}`, 'INVALID_OBJECT');
+    byPrev.set(key, record);
+  }
+  const out: EvidenceRecord[] = [];
+  let cursor = '';
+  while (byPrev.has(cursor)) {
+    const record = byPrev.get(cursor)!;
+    out.push(record);
+    cursor = record.hash;
+  }
+  if (out.length !== objects.length) {
+    throw new EvidenceStoreError(`evidence chain has a gap: ${objects.length - out.length} record(s) do not link to the genesis chain`, 'INVALID_OBJECT');
+  }
+  return out;
 }
 
 function required(env: Record<string, string | undefined>, name: string): string {

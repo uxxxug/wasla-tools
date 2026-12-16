@@ -25,12 +25,16 @@
  *   journal.jsonl     hash-chained, append-only, fsynced (same canonical
  *                     encoding and chain rule as `audit.ts`)
  *   spool/<64 hex>    bytes not yet acknowledged by every destination
+ *
+ * A torn final journal line (a crash in the middle of an append) is set
+ * aside as `journal.jsonl.torn-<time>` and cut off, exactly as `audit.ts`
+ * does; damage anywhere before the last line still refuses to load.
  */
 
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { canonical } from '../audit.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   assertObject,
   digestHex,
@@ -65,6 +69,15 @@ export interface DualStoreOptions {
   sleep?: (ms: number) => Promise<void>;
 }
 
+/**
+ * What an object is, for callers that need to find it again without listing
+ * a destination: the audit seq range an audit segment covers, or the
+ * evidence record id. Recorded in the journal, never used as a key.
+ */
+export type ObjectLabel =
+  | { kind: 'audit-segment'; from: number; to: number; head: string }
+  | { kind: 'evidence-record'; id: string; seq: number };
+
 export type OutcomeState = 'complete' | 'partial' | 'failed' | 'conflict';
 
 export interface StoreOutcome {
@@ -91,7 +104,7 @@ export interface VerifyOutcome {
 }
 
 type JournalBody =
-  | { type: 'accepted'; digest: Digest; class: EvidenceObjectClass; contentType: string; size: number }
+  | { type: 'accepted'; digest: Digest; class: EvidenceObjectClass; contentType: string; size: number; label?: ObjectLabel }
   | { type: 'receipt'; receipt: WriteReceipt };
 
 interface JournalEntry {
@@ -121,6 +134,11 @@ export class DualEvidenceStore {
   private readonly accepted = new Map<Digest, Extract<JournalBody, { type: 'accepted' }>>();
   /** `${digest} ${destination}` -> latest receipt */
   private readonly latest = new Map<string, WriteReceipt>();
+  /** Set when a failed append could not be rolled back: no further append is attempted. */
+  private broken: string | null = null;
+  private retrying: Promise<StoreOutcome[]> | null = null;
+  /** A torn final journal line set aside at load, if any. */
+  readonly recovery: { tornTail?: { bytes: number; savedAs: string } } = {};
 
   constructor(options: DualStoreOptions) {
     const ids = new Set<string>();
@@ -151,7 +169,20 @@ export class DualEvidenceStore {
 
   private load(): void {
     if (!existsSync(this.journalFile)) return;
-    const lines = readFileSync(this.journalFile, 'utf8').split('\n').filter((l) => l.length > 0);
+    let raw = readFileSync(this.journalFile, 'utf8');
+    if (raw.length > 0 && !raw.endsWith('\n')) {
+      // A crash during an append leaves an unterminated last line. It was
+      // never acknowledged to a caller (append returns after the fsync of the
+      // whole line), so it is set aside for inspection and cut off.
+      const cut = raw.lastIndexOf('\n') + 1;
+      const torn = raw.slice(cut);
+      const savedAs = `${this.journalFile}.torn-${this.now().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`;
+      writeFileSync(savedAs, torn, { mode: 0o600 });
+      truncateSync(this.journalFile, Buffer.byteLength(raw.slice(0, cut)));
+      this.recovery.tornTail = { bytes: Buffer.byteLength(torn), savedAs };
+      raw = raw.slice(0, cut);
+    }
+    const lines = raw.split('\n').filter((l) => l.length > 0);
     let prev = GENESIS;
     for (const [index, line] of lines.entries()) {
       let entry: JournalEntry;
@@ -176,16 +207,28 @@ export class DualEvidenceStore {
   }
 
   private append(body: JournalBody): void {
+    if (this.broken) throw new EvidenceStoreError(`evidence journal unusable: ${this.broken}`, 'JOURNAL_BROKEN');
     const prev = this.entries.at(-1);
     const rest = { seq: (prev?.seq ?? 0) + 1, at: this.now().toISOString(), body: JSON.parse(JSON.stringify(body)) as JournalBody, prevHash: prev?.hash ?? GENESIS };
     const entry: JournalEntry = { ...rest, hash: journalHash(rest) };
     let fd: number | undefined;
+    let before: number | undefined;
     try {
       fd = openSync(this.journalFile, 'a', 0o600);
+      before = fstatSync(fd).size;
       const line = `${JSON.stringify(entry)}\n`;
       if (writeSync(fd, line) !== Buffer.byteLength(line)) throw new Error('short write');
       fsyncSync(fd);
     } catch (error) {
+      // Roll a partial line back so the next append does not land after it.
+      if (fd !== undefined && before !== undefined) {
+        try {
+          ftruncateSync(fd, before);
+          fsyncSync(fd);
+        } catch (rollback) {
+          this.broken = `append failed and could not be rolled back: ${safeError(rollback)}`;
+        }
+      }
       throw new EvidenceStoreError(`cannot append to the evidence journal: ${safeError(error)}`, 'JOURNAL_BROKEN');
     } finally {
       if (fd !== undefined) closeSync(fd);
@@ -200,7 +243,7 @@ export class DualEvidenceStore {
   private spool(object: EvidenceObject): void {
     const path = this.spoolPath(object.digest);
     if (existsSync(path) && sha256Digest(readFileSync(path)) === object.digest) return;
-    const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
+    const tmp = `${path}.tmp-${process.pid}-${randomUUID()}`;
     const fd = openSync(tmp, 'w', 0o600);
     try {
       writeSync(fd, object.bytes);
@@ -257,11 +300,11 @@ export class DualEvidenceStore {
   }
 
   /** Stores one object on every destination. Throws only on an invalid object or a journal failure. */
-  async put(object: EvidenceObject): Promise<StoreOutcome> {
+  async put(object: EvidenceObject, label?: ObjectLabel): Promise<StoreOutcome> {
     assertObject(object);
     this.spool(object);
     if (!this.accepted.has(object.digest)) {
-      this.append({ type: 'accepted', digest: object.digest, class: object.class, contentType: object.contentType, size: object.bytes.byteLength });
+      this.append({ type: 'accepted', digest: object.digest, class: object.class, contentType: object.contentType, size: object.bytes.byteLength, ...(label ? { label } : {}) });
     }
     return this.writeTo(object, this.destinations);
   }
@@ -285,8 +328,46 @@ export class DualEvidenceStore {
     return [...this.latest.values()].filter((r) => r.status === 'conflict');
   }
 
-  /** Replays pending writes to the destinations that have not acknowledged them. */
-  async retryPending(): Promise<StoreOutcome[]> {
+  /** True when this digest was accepted (spooled and journaled) at some point. */
+  has(digest: Digest): boolean {
+    return this.accepted.has(digest);
+  }
+
+  /** Accepted objects, oldest first, optionally of one class, with their label. */
+  objects(cls?: EvidenceObjectClass): Array<{ digest: Digest; class: EvidenceObjectClass; label?: ObjectLabel }> {
+    return [...this.accepted.values()]
+      .filter((m) => !cls || m.class === cls)
+      .map((m) => ({ digest: m.digest, class: m.class, ...(m.label ? { label: structuredClone(m.label) } : {}) }));
+  }
+
+  /**
+   * Reads one object back, preferring the given destination kind (the WORM
+   * copy for restores), and returns the first intact bytes with the
+   * destination they came from. `null` when no destination holds it intact.
+   */
+  async readIntact(digest: Digest, prefer: DestinationKind = 's3-object-lock'): Promise<{ bytes: Uint8Array; destination: string; results: ReadResult[] } | null> {
+    const { results } = await this.verify(digest);
+    const ordered = [...results].sort((a, b) => Number(b.kind === prefer) - Number(a.kind === prefer));
+    const hit = ordered.find((r) => r.status === 'intact' && r.bytes && sha256Digest(r.bytes) === digest);
+    return hit ? { bytes: hit.bytes!, destination: hit.destination, results } : null;
+  }
+
+  /**
+   * Replays pending writes to the destinations that have not acknowledged
+   * them. Single-flight: a call while one is running returns the running one,
+   * so a scheduler tick and a manual call never write the same object twice
+   * concurrently.
+   */
+  retryPending(): Promise<StoreOutcome[]> {
+    if (!this.retrying) {
+      this.retrying = this.retryPendingOnce().finally(() => {
+        this.retrying = null;
+      });
+    }
+    return this.retrying;
+  }
+
+  private async retryPendingOnce(): Promise<StoreOutcome[]> {
     const results: StoreOutcome[] = [];
     for (const { digest, destinations } of this.pending()) {
       const meta = this.accepted.get(digest)!;
@@ -315,8 +396,13 @@ export class DualEvidenceStore {
     for (const d of this.destinations) {
       const r = this.latest.get(`${digest} ${d.id}`);
       if (!r || !ACK.has(r.status)) continue;
-      const read = await d.read(digest, r.versionId ? { versionId: r.versionId } : {});
-      if (read.status === 'intact' && read.bytes) return read.bytes;
+      let read: ReadResult;
+      try {
+        read = await d.read(digest, r.versionId ? { versionId: r.versionId } : {});
+      } catch {
+        continue;
+      }
+      if (read.status === 'intact' && read.bytes && sha256Digest(read.bytes) === digest) return read.bytes;
     }
     return null;
   }
@@ -374,16 +460,26 @@ export class DualEvidenceStore {
         const r = this.latest.get(`${digest} ${d.id}`);
         if (!r || !ACK.has(r.status)) continue;
         checked += 1;
-        const read = await d.read(digest, r.versionId ? { versionId: r.versionId } : {});
+        // One destination that cannot be asked is a finding for that
+        // destination, not a reason to skip the rest of the audit.
+        const read = await this.safeRead(d, digest, r.versionId);
         if (read.status !== 'intact') findings.push(read);
         else if (d.kind === 's3-object-lock' && r.versionId) {
           // The pinned version is intact; also report a delete marker hiding it.
-          const current = await d.read(digest);
+          const current = await this.safeRead(d, digest);
           if (current.status === 'hidden') findings.push(current);
         }
       }
     }
     return { checked, findings };
+  }
+
+  private async safeRead(d: EvidenceDestination, digest: Digest, versionId?: string): Promise<ReadResult> {
+    try {
+      return await d.read(digest, versionId ? { versionId } : {});
+    } catch (error) {
+      return { destination: d.id, kind: d.kind, digest, status: 'failed', detail: safeError(error) };
+    }
   }
 
   /** Last receipt per destination for one digest (copies). */

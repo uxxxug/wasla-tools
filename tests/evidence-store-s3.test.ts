@@ -19,8 +19,11 @@ import {
   FsEvidenceDestination,
   S3ObjectLockDestination,
   evidenceObject,
+  ledgerRecordsFromObjects,
   type RetentionConfig,
 } from '../src/evidence-store/index.js';
+import { createToolPlane } from '../src/server.js';
+import { EvidenceLedger } from '../src/evidence.js';
 import { sha256Hex, signV4 } from '../src/evidence-store/sigv4.js';
 import { objectLockConfig, rawS3 } from './evidence-store-s3-client.js';
 
@@ -244,5 +247,36 @@ describe.runIf(!!ENDPOINT)('S3 Object Lock destination (real S3-compatible serve
       ['healthy', 0],
       ['healthy', 0],
     ]);
+  }, 60_000);
+
+  it('end to end: the plane replicates its ledger and audit chain to the locked bucket; anchors verify; the ledger restores from WORM alone', async () => {
+    const d = dest(lockBucket);
+    const hostRoot = mkdtempSync(join(tmpdir(), 'wasla-ev-e2e-host-'));
+    const store = new DualEvidenceStore({ destinations: [new FsEvidenceDestination({ id: 'wasla-host', root: hostRoot }), d], stateDir: mkdtempSync(join(tmpdir(), 'wasla-ev-e2e-state-')), retry: { attempts: 2, baseDelayMs: 50, maxDelayMs: 50 } });
+    const plane = createToolPlane({ adminToken: 'e2e-admin-token-0123456789', executor: { execute: async () => ({}) } as never, evidenceStore: store, evidenceReplication: { autoStart: false, auditEvery: 1 } });
+    for (const n of [1, 2, 3]) {
+      const prepared = plane.ledger.append({ kind: 'operator', phase: 'verified', subject: `tool-${run}-${n}`, artifactDigest: null, issuer: 'ops', payload: { n } });
+      plane.audit.append({ action: 'evidence.posted', outcome: 'accepted', actor: { kind: 'admin-token' }, subject: prepared.subject, detail: { evidenceId: prepared.id } });
+    }
+    const tick = await plane.replicator!.tick();
+    expect(tick, JSON.stringify(tick)).toMatchObject({ ok: true, replicated: 3, anchored: { from: 1, to: 3 } });
+    for (const o of store.objects()) {
+      const [, worm] = store.receipts(o.digest);
+      expect(worm).toMatchObject({ status: 'stored', retention: { mode: 'COMPLIANCE' } });
+      // the writer key used by the plane cannot remove what it wrote
+      expect((await rawS3(ENDPOINT!, writer)('DELETE', `/${lockBucket}/${worm!.key}`, { versionId: worm!.versionId! })).status).toBe(403);
+    }
+    const anchors = await plane.replicator!.verifyAuditAnchors();
+    expect(anchors).toMatchObject({ segments: 1, entries: 3, mismatches: [], unreadable: [] });
+    const fromWorm: Uint8Array[] = [];
+    for (const o of store.objects('evidence-record')) {
+      const [, worm] = store.receipts(o.digest);
+      const read = await d.read(o.digest, { versionId: worm!.versionId! });
+      expect(read.status).toBe('intact');
+      fromWorm.push(read.bytes!);
+    }
+    const restored = new EvidenceLedger({ records: ledgerRecordsFromObjects(fromWorm.reverse()) });
+    expect(restored.all().map((r) => r.hash)).toEqual(plane.ledger.all().map((r) => r.hash));
+    plane.server.close();
   }, 60_000);
 });

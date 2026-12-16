@@ -3,6 +3,18 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-16 — Evidence store wired into the plane (directive §9.5)
+
+- Change: `src/evidence-store/replicator.ts` and `server.ts` wiring: background
+  replication of the evidence ledger and the audit chain, anchor check against the
+  WORM copy, `GET /v1/evidence-store/health`, production requires the store unless
+  `WASLA_EVIDENCE_STORE=off`. Store fixes: torn journal tail set aside, failed append
+  rolled back, `audit()` survives a throwing read, single-flight `retryPending()`,
+  unique spool temp names.
+- Tests: `tests/evidence-replication.test.ts` (20) and one end-to-end test in
+  `tests/evidence-store-s3.test.ts`, run locally against Versity Gateway v1.12.0
+  (release binary, not the pinned image) — 14 passed. Production provider: Unverified.
+
 ## 2026-12-16 — Evidence storage to two independent destinations (directive §12)
 
 - Change: new `src/evidence-store/` — one `EvidenceDestination` interface (no delete),

@@ -147,11 +147,54 @@ ids and prefix); nothing is defaulted except the destination ids.
 | `WASLA_EVIDENCE_S3_ACCESS_KEY_ID`, `WASLA_EVIDENCE_S3_SECRET_ACCESS_KEY` | WORM only |
 | `WASLA_EVIDENCE_S3_RETENTION_SOURCE`, `_MODE`, `_DAYS` | WORM (§5) |
 
-## 7. Not done here (Fact / Owner action)
+## 7. Wiring into the plane (`replicator.ts`)
 
-- Not wired into `server.ts`: nothing calls `put()` for new evidence or
-  audit segments yet, and there is no scheduler for `retryPending()` or
-  `audit()`. That integration is the next change (ROADMAP).
+- `createToolPlane({ evidenceStore })` builds an `EvidenceReplicator`. The
+  main block builds the store with `evidenceStoreFromEnv()` whenever a
+  `WASLA_EVIDENCE_*` variable is set, and always in production. Production
+  refuses to start without it unless `WASLA_EVIDENCE_STORE=off` is set
+  explicitly (an owner decision; reported as `evidenceStore.optedOut` in
+  `/v1/capabilities`). `off` together with `WASLA_EVIDENCE_*` is refused.
+  The WORM secret must differ from `TOOL_PLANE_TOKEN` and `RUNNER_TOKEN`.
+- Write path: the local state (`state.json`, `audit.log`) stays the
+  write-ahead source of truth; requests never wait on a remote destination.
+  The replicator catches up in the background, so a crash between a local
+  commit and replication loses nothing: on start it reconciles the whole
+  ledger by digest, and the audit anchor cursor is the highest `to` of the
+  `audit-segment` labels in the journal.
+- One tick (single-flight, interval default 30 s, `unref`): reconcile the
+  ledger → anchor the audit tail as one contiguous segment (≤ 1000 entries,
+  label `{from, to, head}`) → `retryPending()` (itself single-flight) →
+  every `auditEvery` ticks (default 10, and the first) `audit()` and
+  `verifyAuditAnchors()`. New missing / tampered / hidden copies, conflicts
+  and anchor mismatches are written once each to the audit log as
+  `evidence-store.finding` and to stderr. A destination that cannot be read
+  right now is a health matter, not a finding.
+- `GET /v1/evidence-store/health` (admin credential): one entry per
+  destination with its own status, checks, backlog and conflicts, plus the
+  last tick and `anchoredTo`. There is no combined verdict.
+- Restore: `ledgerRecordsFromObjects()` orders records read back from a
+  destination by their `prevHash` chain and refuses a gap, a fork or a
+  duplicate; `EvidenceLedger` then recomputes every hash on load.
+  `readIntact()` prefers the WORM copy and re-hashes it.
+
+### Limits of local protection (Fact)
+
+- The WASLA-host copy, the journal and the spool are owned by the plane's
+  uid: that uid can delete or rewrite them. On that destination the store
+  only detects (`audit()` against the digest key, and against the WORM
+  copy); it cannot prevent.
+- `verifyAuditAnchors()` detects a local audit log that was edited, cut or
+  fully rewritten with a recomputed chain, but only for entries already
+  anchored, and only while the journal that lists the anchors is intact.
+  An attacker with the host can delete the journal and the log together;
+  the locked segments then still exist on the WORM bucket, but finding them
+  needs `s3:ListBucket`, which the writer deliberately lacks. A separate
+  read-only auditor credential with ListBucket is an owner decision.
+- Entries written after the last tick (≤ one interval) are not yet anchored.
+
+## 8. Not done here (Fact / Owner action)
+
 - Owner action: provision the WORM bucket (provider, region, Object Lock at
   creation, versioning), the writer credential with the policy in §4, the
   host user and directory, and decide retention (§5). No external service
@@ -161,7 +204,7 @@ ids and prefix); nothing is defaulted except the destination ids.
   environment). Behaviour on a specific provider is Unverified until tested
   there.
 
-## 8. Tests
+## 9. Tests
 
 - `tests/evidence-store.test.ts` (always runs): host destination, retention
   without default, configuration refusals, and the two-destination store
@@ -178,7 +221,17 @@ ids and prefix); nothing is defaulted except the destination ids.
   version not deletable or shortenable even by the owner, writer key cannot
   delete or reconfigure, delete marker detected as `hidden`, conflict not
   overwritten, payload hash enforced by the server, real outage (server
-  stopped) then recovery.
+  stopped) then recovery, and an end-to-end run: the plane replicates its
+  ledger and audit chain to the locked bucket, the writer cannot delete
+  what it wrote, anchors verify, and the ledger restores from the WORM copies
+  alone.
+- `tests/evidence-replication.test.ts` (always runs, WORM stand-in): wiring,
+  per-destination health route, idempotency, single-flight ticks, partial
+  failure and recovery, restart (unreplicated records and backlog, anchor
+  cursor), hash mismatch audited once, a throwing destination read, a local
+  audit log rewritten with a valid chain or shortened, the scheduler,
+  restore drill and refusals (gap, forged record, fork), production
+  posture, torn journal tail, single-flight `retryPending()`, spool names.
 
 ```bash
 npx vitest run tests/evidence-store.test.ts
