@@ -146,6 +146,42 @@ jobs:
           npm run --silent vm:probe | tee "$RUNNER_TEMP/probe.json"
           node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if (r.status!=="BLOCKED"||r.reason!=="kvm-unavailable") { console.error("expected BLOCKED/kvm-unavailable"); process.exit(1) }' "$RUNNER_TEMP/probe.json"
 
+  # The control-plane image (Dockerfile) is built and run here and NEVER
+  # pushed: no registry login, no publish step, read-only token. It proves
+  # the image runs as uid 65532, carries only dist/ + package.json, cannot
+  # modify its own code, and refuses to start without its token and Core.
+  container-image:
+    name: container image (build and run, never pushed)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+      - name: Static Dockerfile gate
+        run: node scripts/check-dockerfile.mjs
+      - name: Build the image (local only, no push)
+        run: docker build --pull --tag wasla-tools-plane:ci .
+      - name: Runs as uid 65532 in production posture with only the built output
+        run: |
+          set -euo pipefail
+          img=wasla-tools-plane:ci
+          test "$(docker image inspect -f '{{.Config.User}}' "$img")" = "65532:65532"
+          docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$img" | grep -qx 'NODE_ENV=production'
+          test "$(docker run --rm --network none --read-only "$img" -e 'process.stdout.write(String(process.getuid())+":"+String(process.getgid()))')" = "65532:65532"
+          test "$(docker run --rm --network none --read-only "$img" -e 'process.stdout.write(require("fs").readdirSync("/app").sort().join(","))')" = "dist,package.json"
+          docker run --rm --network none "$img" -e 'try { require("fs").writeFileSync("/app/dist/server.js", "x"); process.exit(1) } catch (e) { if (e.code !== "EACCES") throw e }'
+      - name: Refuses to start without its token, and without Core
+        run: |
+          set -uo pipefail
+          img=wasla-tools-plane:ci
+          out=$(docker run --rm --network none --read-only "$img" 2>&1); code=$?
+          echo "$out"
+          { test "$code" -ne 0 && grep -q 'TOOL_PLANE_TOKEN is required' <<<"$out"; } || exit 1
+          out=$(docker run --rm --network none --read-only -e TOOL_PLANE_TOKEN=ci-only-not-a-secret-0123456789 "$img" 2>&1); code=$?
+          echo "$out"
+          { test "$code" -ne 0 && grep -q 'production requires a Core identity verifier' <<<"$out"; } || exit 1
+
   # Real isolation: GitHub-hosted ubuntu-24.04 runners expose /dev/kvm
   # (owned by root:kvm). This job opens it to the runner user, builds the
   # pinned guest twice (the rootfs must be bit-for-bit reproducible and equal

@@ -3,6 +3,24 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-16 — Control-plane image definition (non-root, pinned, never pushed)
+
+- Gap on `main` f3ca8d6: no image definition. A deployment would have had to write its own,
+  with no guarantee of a non-root user, pinned bases or the production posture.
+- Added `Dockerfile`: a build stage `node:22-bookworm-slim@sha256:bb1bfa8e…` running `npm ci` and
+  `npm run build`, and a runtime stage `gcr.io/distroless/nodejs22-debian12:nonroot@sha256:13593b75…`
+  with uid 65532, only `dist/` and `package.json` (root-owned), `NODE_ENV=production` and exec-form CMD.
+  `.dockerignore` denies by default. The runners are deliberately not containerised.
+- Gate: `scripts/check-dockerfile.mjs` refuses an unpinned base, a root, named or missing USER,
+  ADD, secrets in ARG/ENV, curl/wget, `npm install`, privilege-adding RUN, RUN after the final USER,
+  shell-form CMD, a non-production or missing NODE_ENV, and a build context that is not
+  deny-by-default or re-includes `.env`/evidence/state. `tests/check-dockerfile.test.ts` (15) runs it
+  in the required job on the repository file and on 13 mutations plus build-context cases.
+- CI job `container image (build and run, never pushed)`: builds the image and checks uid
+  65532:65532, `NODE_ENV=production`, `/app` = `dist,package.json`, `EACCES` when writing its own code,
+  and refusal to start without the token and without Core. No registry login, no push. Making
+  it a required check is a ruleset change for the owner.
+
 ## 2026-12-16 — Risk register ids are unique and gated
 
 - Audit of `main` 31e24cac: `docs/RISK_REGISTER.md` had two `T-5` rows (line 6, guest memory

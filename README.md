@@ -158,3 +158,17 @@ commit, and `tests/contract-parity.test.ts` holds the validator to it.
   `node dist/server.js`, not the dev tooling.
 - `@types/node` stays on the 22 line to match the CI runtime. Dependabot
   ignores its majors until `node-version` in `ci.yml` moves (2026-12-10).
+
+## Container image
+
+`Dockerfile` builds the **control plane** only. The build stage is `node:22-bookworm-slim` and the runtime is
+`gcr.io/distroless/nodejs22-debian12:nonroot`, both pinned by digest. The runtime has no shell and no
+package manager, and runs as uid/gid 65532. It holds only `dist/` and `package.json` (there are no runtime
+dependencies), owned by root so the process cannot change its own code. `NODE_ENV=production` is set, so the
+image refuses to start without `TOOL_PLANE_TOKEN`, `CORE_URL` and the Core tool-permission check. Mount
+`STATE_DIR` as a durable volume writable by 65532; `--read-only` works.
+
+The runners are not containerised: they need host bubblewrap, a delegated cgroup v2 subtree and
+`/dev/kvm`. `scripts/check-dockerfile.mjs` gates the definition in the required job
+(`tests/check-dockerfile.test.ts`). The `container image (build and run, never pushed)` job builds and
+runs it. Nothing is published or deployed from this repository.
