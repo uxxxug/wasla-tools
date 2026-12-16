@@ -356,18 +356,21 @@ export function createToolPlane(options: ServerOptions) {
   }
 
   /**
-   * Every entry with `seq > after`, paging past `AuditLog.list`'s cap of 1000.
-   * Recovery must see the whole tail: an engage audited 1001 entries after the
-   * state mark must still be re-applied (stopping is the safe side).
+   * Every entry with `seq > after` — the whole tail, not `AuditLog.list`'s
+   * first 1000. Recovery must see it all: an engage audited 1001 entries after
+   * the state mark must still be re-applied (stopping is the safe side).
+   * The result is checked to be contiguous (`after + 1` … `audit.length`):
+   * no gap, no overlap; a mismatch stops start-up instead of recovering from
+   * a partial view.
    */
   function entriesAfter(after: number): AuditEntry[] {
-    const out: AuditEntry[] = [];
-    for (let cursor = after; ; ) {
-      const page = audit.list({ after: cursor, limit: 1000 });
-      out.push(...page);
-      if (page.length < 1000) return out;
-      cursor = page[page.length - 1]!.seq;
+    const tail = audit.since(after);
+    const first = Math.max(after, 0) + 1;
+    for (const [i, entry] of tail.entries()) {
+      if (entry.seq !== first + i) throw new Error(`audit recovery: entry ${first + i} expected, found seq ${entry.seq}`);
     }
+    if (first + tail.length - 1 !== Math.max(audit.length, after)) throw new Error(`audit recovery: tail ends at ${first + tail.length - 1}, log length ${audit.length}`);
+    return tail;
   }
 
   // ------------------------------------------------------------- recovery

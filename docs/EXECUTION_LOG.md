@@ -15,6 +15,14 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
 - Tests: `tests/audit-durability.test.ts` — "an engage more than 1000 entries after the state
   mark is still re-applied on restart". Fails on `main` (restarted released), passes with the
   fix. The outbox de-duplication uses the same helper; no separate test.
+- Review update 2026-12-16 (main f3ca8d6): recovery now reads the tail with `AuditLog.since(after)`
+  (one slice, uncapped; `seq` is `index + 1` by the chain check) instead of a 1000-entry paging loop,
+  and checks the tail is contiguous `after+1 … length` (no gap/overlap; a mismatch stops start-up).
+  No cursor loop remains, so no infinite loop is possible. Tests added: outbox de-dup beyond entry
+  1000; `since` boundaries 0/1/999/1000/1001/2000/2001 (and negative/fractional `after`); engage
+  beyond entry 2500 plus a torn tail on the same restart, then a second restart recovers nothing;
+  100 000-entry tail found in bounded time (local ~7.6 s for the whole test incl. writing the log;
+  the earlier paging loop ~12.7 s). With `main`'s `src/server.ts` the four recovery tests fail.
 
 ## 2026-12-16 — Risk register ids are unique and gated
 
