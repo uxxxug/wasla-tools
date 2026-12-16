@@ -113,6 +113,8 @@ jobs:
         run: |
           echo $$ | sudo tee /sys/fs/cgroup/wasla/runner/cgroup.procs
           npm run smoke:prod
+      - name: Built entry points refuse a missing or contradictory WASLA_TOOLS_ENV
+        run: npm run smoke:posture
       - name: Documentation gate
         run: npm run check:docs
 
