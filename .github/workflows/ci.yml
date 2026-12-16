@@ -6,6 +6,12 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Merge Queue (handover §12): the queue builds a temporary
+  # `gh-readonly-queue/main/...` ref and waits for the same three required
+  # checks on it. Without this trigger the checks never report there and every
+  # queued PR waits until it times out. No job reads PR-only event fields, so
+  # each job runs unchanged on a queue ref.
+  merge_group:
 
 permissions:
   contents: read
