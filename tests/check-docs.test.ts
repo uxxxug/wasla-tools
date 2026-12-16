@@ -47,5 +47,9 @@ describe('doc gate: risk register', () => {
     const malformed = gate((register) => register.replace('| T-9 |', '| T-9a |'));
     expect(malformed.status).toBe(1);
     expect(malformed.out).toMatch(/malformed risk id "T-9a"/);
+    // A row whose id does not start with `T-` is still a risk row and still checked.
+    const otherPrefix = gate((register) => register.replace('| T-9 |', '| X-9 |'));
+    expect(otherPrefix.status).toBe(1);
+    expect(otherPrefix.out).toMatch(/malformed risk id "X-9"/);
   });
 });

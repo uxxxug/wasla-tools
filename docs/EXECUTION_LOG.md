@@ -14,6 +14,9 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
 - Tests: `tests/check-docs.test.ts` (3) runs the gate on a copy of the docs: passes the
   repository register, refuses a duplicated id, a missing status and a malformed id. The
   gate on the unfixed register fails with `duplicate risk id T-5 (first at line 6)`.
+- Review 2026-12-16 (main beb703cc): the gate only looked at rows starting with `T-`, so a
+  row with any other id (`X-9`, empty) was skipped instead of refused. Every table body row
+  is now checked; test case added (fails with the earlier gate).
 
 ## 2026-12-16 — CI runs on Merge Queue refs (`merge_group`)
 

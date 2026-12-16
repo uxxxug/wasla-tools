@@ -33,7 +33,9 @@ for (const doc of ['docs/TOOL_PLANE.md', 'docs/INGESTION_RUNBOOK.md', 'docs/ADR-
 const register = readFileSync(join(root, 'docs/RISK_REGISTER.md'), 'utf8');
 const seenRiskIds = new Map();
 for (const [index, line] of register.split('\n').entries()) {
-  if (!/^\|\s*T-/.test(line)) continue;
+  // Every table body row is a risk row: skipping rows that do not start with
+  // `T-` would let a malformed id (`X-3`, `t-3`, ``) escape the gate.
+  if (!/^\|/.test(line) || /^\|\s*ID\s*\|/.test(line) || /^\|\s*-{3}/.test(line)) continue;
   const cells = line.split('|').slice(1, -1).map((cell) => cell.trim());
   const where = `docs/RISK_REGISTER.md:${index + 1}`;
   const id = cells[0];
