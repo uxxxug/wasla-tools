@@ -1,6 +1,6 @@
 {
-  "source": "uxxxug/wasla-core",
-  "commit": "d329b7d76b8ebb3ec13e3bc2d9c29596d65fd1b2",
+  "source": "waslah-app/core",
+  "commit": "ebfad787029481add78621e8ef8637f6b8b870e9",
   "path": "contracts/tools/",
   "files": {
     "tool-manifest.v1.schema.json": "sha256:48b5979e0c5187857c08541b38dda3eb16aa81bf9e4ea9d70f8a3d93b480b34f",
@@ -31,7 +31,7 @@
   "consumesToolAccess": {
     "contract": "POST /v1/tools/access/check",
     "file": "contracts/openapi/core-v1.yaml",
-    "introducedBy": "uxxxug/wasla-core#130 (ADR 0033)",
+    "introducedBy": "waslah-app/core#130 (ADR 0033)",
     "request": {
       "required": [
         "permission"
