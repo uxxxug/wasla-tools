@@ -7,8 +7,12 @@ WORM / Object Lock semantics. This document describes the code in
 reported, and how retention is configured. It sets **no** retention period:
 that is an owner decision (§5).
 
-Status: implemented and tested as a library. Not wired into `server.ts`, not
-deployed, no bucket provisioned (§7).
+Status: implemented, tested, and wired into the plane: `src/server.ts` builds
+an `EvidenceReplicator` (`src/evidence-store/replicator.ts`) that replicates
+the evidence ledger and the audit chain in the background, serves
+`GET /v1/evidence-store/health`, and refuses a production start without a
+store (§7). Not deployed; no bucket, credential or retention value is
+provisioned or set by this repository (§8, owner decisions in §5).
 
 ## 1. Model
 
