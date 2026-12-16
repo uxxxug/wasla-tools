@@ -37,9 +37,14 @@ curl -sS -X POST "$TOOL_PLANE/v1/evidence" \
 
 ```bash
 curl -sS -X POST "$TOOL_PLANE/v1/tools/acme%2Ftool/transition" \
-  -H "authorization: Bearer $TOOL_PLANE_TOKEN" -H 'content-type: application/json' \
-  -d '{"to":"accepted","evidenceId":"ev-…","actor":"reviewer:name"}'
+  -H "authorization: Bearer $TOOL_PLANE_TOKEN" -H "x-wasla-core-session: $CORE_SESSION" \
+  -H 'content-type: application/json' \
+  -d '{"to":"accepted","evidenceId":"ev-…"}'
 ```
+
+مع Core (إلزامي في الإنتاج) الفاعل هو صاحب جلسة Core المُتحقَّق منها ويحتاج `tools.approve`؛ لا يُقرأ من الجسم.
+`actor` في الجسم اختياري، وإن وُجد يجب أن يساوي `principal_id` وإلا `403 ACTOR_MISMATCH`.
+بلا Core (تطوير فقط) يبقى `actor` في الجسم إلزامياً.
 
 `scan.verdict = block` أو ترخيص غير متوافق ⇒ `rejected`، ويبقى السجلّ للتدقيق.
 
@@ -56,7 +61,7 @@ curl -sS -X POST "$TOOL_PLANE/v1/evidence" \
 اختلاف البصمة عن البيان ⇒ الرفض. لا تُعدّل البيان ليطابق؛ أعِد الفحص.
 
 `issuer` يجب أن يكون من `EVIDENCE_ISSUERS` المعلنة عند تشغيل الخدمة؛ اسم مخترع يُرفض بـ`UNTRUSTED_EVIDENCE_ISSUER`.
-و`operator` (الإيقاف/الحذف) يحتاج رمز التحكّم وفاعلاً في `OPERATORS`.
+و`operator` (الإيقاف/الحذف) يحتاج رمز التحكّم وفاعلاً في `OPERATORS` (مع Core: قائمة `principal_id`).
 
 ## ٤. الإتاحة (available)
 
