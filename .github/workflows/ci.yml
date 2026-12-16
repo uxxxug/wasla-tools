@@ -173,7 +173,8 @@ jobs:
           docker run --rm --network none "$img" -e 'try { require("fs").writeFileSync("/app/dist/server.js", "x"); process.exit(1) } catch (e) { if (e.code !== "EACCES") throw e }'
       - name: Refuses to start without its token, and without Core
         run: |
-          set -uo pipefail
+          # GitHub runs steps with bash -e; a refusal is the expected outcome here.
+          set +e -uo pipefail
           img=wasla-tools-plane:ci
           out=$(docker run --rm --network none --read-only "$img" 2>&1); code=$?
           echo "$out"
