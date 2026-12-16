@@ -37,9 +37,43 @@ export interface EvidenceRecord {
   at: string;
   /** Structured, reviewable payload. Must never contain secret values. */
   payload: Record<string, unknown>;
-  /** sha256 of the previous record plus this record's canonical body. */
+  /** sha256 of the previous record plus this record's canonical body (see `hashVersion`). */
   hash: string;
   prevHash: string | null;
+  /**
+   * Hash format. Absent = v1 (legacy): `sha256(canonical(body) ‖ prevHash)`, where the body
+   * omits `id`. `2` = v2: `sha256("wasla-evidence-v2\n" ‖ canonical({id, ...body}) ‖ prevHash)`.
+   * v1 bound neither the id nor the format, so swapping ids between records went undetected (F-18).
+   * New records are always v2; v1 is accepted only as a prefix of the chain, never after a v2 record.
+   */
+  hashVersion?: 2;
+}
+
+/** Domain separator for v2 hashes: a v1 body can never collide with a v2 body. */
+const V2_DOMAIN = 'wasla-evidence-v2\n';
+
+type HashedBody = Omit<EvidenceRecord, 'hash' | 'prevHash' | 'hashVersion'>;
+
+function bodyOf(record: EvidenceRecord): HashedBody {
+  return {
+    id: record.id,
+    kind: record.kind,
+    phase: record.phase,
+    subject: record.subject,
+    artifactDigest: record.artifactDigest,
+    issuer: record.issuer,
+    at: record.at,
+    payload: record.payload,
+  };
+}
+
+/** Exported for tests and for an off-host verifier; the ledger is the only writer. */
+export function evidenceHash(body: HashedBody, prevHash: string | null, version: 1 | 2): string {
+  if (version === 2) {
+    return createHash('sha256').update(V2_DOMAIN).update(canonical(body)).update(prevHash ?? '').digest('hex');
+  }
+  const { id: _id, ...v1 } = body;
+  return createHash('sha256').update(canonical(v1)).update(prevHash ?? '').digest('hex');
 }
 
 export class EvidenceError extends Error {
@@ -99,7 +133,10 @@ export interface LedgerOptions {
 
 /**
  * Append-only ledger. `verify()` recomputes the whole chain, so deleting,
- * reordering or editing any record is detectable. Restoring from a snapshot
+ * reordering or editing any record is detectable, and (v2) so is swapping ids between records.
+ * **Not detectable on the host alone:** whoever controls the snapshot file can recompute the
+ * whole chain (F-18 / T-8). That needs an anchor of the chain head off the host or a key held
+ * off the host; neither exists yet, so F-18 stays open. Restoring from a snapshot
  * re-verifies the chain before the ledger is usable: a corrupted file is
  * refused, never trusted.
  */
@@ -129,7 +166,8 @@ export class EvidenceLedger {
     const payload = structuredClone(input.payload ?? {});
     assertNoSecrets(payload);
     const prev = this.records.at(-1) ?? null;
-    const body = {
+    const body: HashedBody = {
+      id: `ev-${randomUUID()}`,
       kind: input.kind,
       phase: input.phase,
       subject: input.subject,
@@ -138,8 +176,8 @@ export class EvidenceLedger {
       at: input.at ?? new Date().toISOString(),
       payload,
     };
-    const hash = createHash('sha256').update(canonical(body)).update(prev?.hash ?? '').digest('hex');
-    return { id: `ev-${randomUUID()}`, ...body, hash, prevHash: prev?.hash ?? null };
+    const prevHash = prev?.hash ?? null;
+    return { ...body, hash: evidenceHash(body, prevHash, 2), prevHash, hashVersion: 2 };
   }
 
   /** Adds a prepared record. Refuses one prepared against an older tail (it would break the chain). */
@@ -174,20 +212,20 @@ export class EvidenceLedger {
   /** Throws on the first structural defect; returns the record count on success. */
   verify(): number {
     let prevHash: string | null = null;
+    let seenV2 = false;
     for (const [index, record] of this.records.entries()) {
       if (record.prevHash !== prevHash) {
         throw new EvidenceError(`chain broken at ${index}: prevHash mismatch`, 'CHAIN_BROKEN');
       }
-      const body = {
-        kind: record.kind,
-        phase: record.phase,
-        subject: record.subject,
-        artifactDigest: record.artifactDigest,
-        issuer: record.issuer,
-        at: record.at,
-        payload: record.payload,
-      };
-      const expected: string = createHash('sha256').update(canonical(body)).update(prevHash ?? '').digest('hex');
+      const version = record.hashVersion === undefined ? 1 : record.hashVersion;
+      if (version !== 1 && version !== 2) {
+        throw new EvidenceError(`record ${record.id} has unknown hash version`, 'CHAIN_BROKEN');
+      }
+      if (version === 1 && seenV2) {
+        throw new EvidenceError(`chain broken at ${index}: legacy v1 record after a v2 record`, 'CHAIN_BROKEN');
+      }
+      if (version === 2) seenV2 = true;
+      const expected = evidenceHash(bodyOf(record), prevHash, version);
       if (expected !== record.hash) {
         throw new EvidenceError(`record ${record.id} hash mismatch`, 'CHAIN_BROKEN');
       }

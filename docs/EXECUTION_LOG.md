@@ -17,6 +17,43 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
 - Review 2026-12-16 (main beb703cc): the gate only looked at rows starting with `T-`, so a
   row with any other id (`X-9`, empty) was skipped instead of refused. Every table body row
   is now checked; test case added (fails with the earlier gate).
+## 2026-12-16 — Malformed request target no longer kills the plane or the runner
+
+- Audit of `main` 31e24cac: `src/server.ts` built `new URL(req.url ?? '/', 'http://localhost')`
+  before its `try`, and `src/runner/http.ts` called `decodeURIComponent` on the cancel path
+  unguarded. Both handlers are `async`, so the throw became an unhandled rejection and Node
+  terminated the process. Reproduced: one unauthenticated `GET http://a:99999/ HTTP/1.1`
+  stopped the control plane (`TypeError: Invalid URL`, `ERR_INVALID_URL`); one authenticated
+  `POST /v1/runs/%E0%A4%A/cancel` stopped the runner and every run on it (`URIError`).
+- Fix: both parse steps answer 400 instead of throwing.
+- Tests: `tests/http-malformed-target.test.ts` (2) sends the raw requests, asserts a 400, a
+  following `/healthz` 200 and no unhandled rejection. Mutation: reverting either source
+  change makes its test fail (request unanswered).
+- Review 2026-12-16 (main beb703cc), added to this PR: the runner handler had no catch at all,
+  and `readJson` returns `null` for the body `null`; `POST /v1/execute` and
+  `POST /v1/kill-switch` then read `.toolId` / `.engaged` off `null` and the runner process
+  exited (reproduced with the built `dist/runner/http.js`, Node 20.20.2). Fix: a non-object
+  JSON body is a 400, and both servers wrap their async handler so anything that still
+  escapes is answered 500 (or the one connection is dropped) instead of killing the process.
+  Tests: two more cases (runner: `null`/`[]`/`1`/`"x"` on both routes; plane: `null` on five
+  POST routes). Mutation: reverting `src/runner/http.ts` fails the runner case.
+
+## 2026-12-15 — Evidence hash v2 binds the record id (F-18, partial)
+
+- Audit of `main` d79e6b3f: `src/evidence.ts` hashed `canonical(body) ‖ prevHash` with a body
+  that omitted `id`, while the class comment claimed any edit was detectable. Swapping the ids
+  of two records passed `verify()` (pinned as a v1 regression test).
+- Fix: `hashVersion: 2` on every new record; v2 = `sha256("wasla-evidence-v2\n" ‖
+  canonical({id, ...body}) ‖ prevHash)`. Compatible migration: an existing v1 chain still
+  restores and new records continue it as v2; a v1 record after a v2 record, a stripped
+  version and an unknown version are refused. No rewrite of stored chains.
+- Tests: `tests/evidence-chain-v2.test.ts` (12): id swap, single id rename, field edit,
+  reorder, downgrade, unknown version, migration, documented formula, and a test that pins
+  what is **still not** detected (a full consistent rewrite). Mutation: removing the id from
+  the v2 hash fails 3 tests. Local (Node 26.15.0): 334 passed, 73 skipped; 3 files fail on
+  this host exactly as on `main` (RLIMIT_DATA / namespaces in the audit sandbox).
+- Still open: T-8 / F-18 need an anchor of the chain head off the host or an HMAC key held
+  off the host. Owner decision; no provider chosen, no key on the host.
 
 ## 2026-12-16 — CI runs on Merge Queue refs (`merge_group`)
 
