@@ -3,6 +3,20 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-16 — Egress filter recognises every IPv6 spelling of a non-public address
+
+- Audit of `main`: `isNonPublicAddress` in `src/runner/egress.ts` unwrapped only the dotted
+  `::ffff:a.b.c.d` form and looked only at the first IPv6 group. `::ffff:7f00:1` (loopback in
+  hex), `::ffff:a9fe:a9fe` (metadata), `::127.0.0.1` (IPv4-compatible), `fec0::/10`,
+  `2002::/16` (6to4), `2001::/23` (Teredo/ORCHID), `64:ff9b:1::/48`, `100::/64` were treated as
+  public, so a hostile allowlisted name resolving to them would be dialled. Severity P3: the
+  allowlist is still required and the VM tier has its own egress boundary.
+- Fix: the address is expanded to eight groups (embedded dotted IPv4, `::`, zone id) and
+  checked against the IANA special-purpose ranges; mapped addresses re-check the embedded IPv4;
+  malformed input stays non-public (fail closed).
+- Tests: `tests/runner-hardening.test.ts` adds 18 non-public and 5 public cases; it fails on
+  the previous classifier.
+
 ## 2026-12-16 — Risk register ids are unique and gated
 
 - Audit of `main` 31e24cac: `docs/RISK_REGISTER.md` had two `T-5` rows (line 6, guest memory
