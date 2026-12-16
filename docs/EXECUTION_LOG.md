@@ -3,6 +3,22 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-16 — CI runs on Merge Queue refs (`merge_group`)
+
+- Change: `.github/workflows/ci.yml` gains `on: merge_group`. Nothing else changes: no job,
+  step, pin or required-check name.
+- Reason: handover §12 adds Merge Queue to all five repositories. A queued PR waits for
+  the ruleset's three required checks (`typecheck, tests, doc gate`,
+  `vm contract and refusal (no KVM host)`, `vm isolation (KVM, Firecracker microVM)`) on
+  the queue's `gh-readonly-queue/main/*` ref. A workflow without `merge_group` never
+  reports them there.
+- Read before the change: no job has an `if:` and no step reads `github.event.*`,
+  `github.head_ref` or `github.base_ref`. `concurrency` keys on `github.ref`, which is
+  unique per queue entry. So every job behaves the same on a queue ref as on a PR.
+- Not done here: enabling the queue is a ruleset change (a `merge_queue` rule on
+  `Main protection (Tool Plane)`), and it follows only after this merges. Until then
+  `merge_group` never fires and the PR path is unchanged.
+
 ## 2026-12-15 — Core pin d329b7d → ebfad78 (retires Core registry waiver)
 
 - `schemas/PIN.json` `commit` moved from `d329b7d7` to Core main `ebfad787`, and
