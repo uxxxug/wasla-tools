@@ -36,7 +36,7 @@ function sha256(path: string): string {
 
 describe('Core contract parity', () => {
   it('vendors the published schemas unchanged', () => {
-    expect(pin.source).toBe('uxxxug/wasla-core');
+    expect(pin.source).toBe('waslah-app/core');
     expect(pin.commit).toMatch(/^[0-9a-f]{40}$/);
     expect(sha256(join(schemas, 'tool-manifest.v1.schema.json'))).toBe(pin.files['tool-manifest.v1.schema.json']);
     expect(sha256(join(schemas, 'tool-record.v1.schema.json'))).toBe(pin.files['tool-record.v1.schema.json']);
