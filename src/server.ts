@@ -45,7 +45,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import type { TaskSpec, ToolManifest } from './contracts.js';
 import { EvidenceLedger, type EvidenceKind } from './evidence.js';
 import { ToolRegistry } from './registry.js';
-import { Orchestrator, type Executor } from './orchestrator.js';
+import { Orchestrator, type Executor, type RunnerCapabilities } from './orchestrator.js';
 import { isolationProfile } from './policy.js';
 import { planInstall, supportedKinds } from './adapters/index.js';
 import { manifestProblems } from './validate.js';
@@ -211,6 +211,51 @@ function remoteExecutor(options: ServerOptions): Executor {
   });
 }
 
+const PRODUCTION_BOUNDARY: Record<RiskClass, ReadonlyArray<'namespace-sandbox' | 'vm'>> = {
+  low: ['namespace-sandbox', 'vm'],
+  medium: ['namespace-sandbox', 'vm'],
+  high: ['namespace-sandbox', 'vm'],
+  critical: ['vm'],
+};
+
+/** Why a production plane must not dispatch a tool of `risk` to a runner reporting `caps`; null when it may. */
+export function productionDispatchGap(caps: RunnerCapabilities, risk: RiskClass): string | null {
+  if (caps.production !== true) return `runner ${caps.runner} is not in production posture`;
+  if (caps.killSwitch?.engaged) return `runner ${caps.runner} kill switch is engaged`;
+  const tier = caps.tiers[risk];
+  if (!tier || !tier.runs) return `runner ${caps.runner} refuses ${risk}${tier?.reason ? `: ${tier.reason}` : ''}`;
+  if (!tier.boundary || !PRODUCTION_BOUNDARY[risk].includes(tier.boundary as 'namespace-sandbox' | 'vm')) {
+    return `${risk} requires ${PRODUCTION_BOUNDARY[risk].join(' or ')}; runner ${caps.runner} offers ${tier.boundary ?? 'nothing'}`;
+  }
+  return null;
+}
+
+/**
+ * Production: ask the runner what it enforces BEFORE dispatching. The
+ * attested enforcement is still checked after the run (orchestrator), but a
+ * tool that ran on a host without the required boundary has already had its
+ * effects; this refuses the dispatch instead. Unknown capabilities refuse.
+ */
+function preflightExecutor(inner: Executor): Executor {
+  const refused = (detail: string) => ({ ok: false, detail: `refused before dispatch: ${detail}`, measuredDigest: '', durationMs: 0 });
+  return {
+    async execute(input) {
+      let caps: RunnerCapabilities;
+      try {
+        caps = await inner.capabilities!();
+      } catch (error) {
+        return refused(`runner capabilities unavailable (${(error as Error).message})`);
+      }
+      const gap = productionDispatchGap(caps, input.isolation.risk);
+      if (gap) return refused(gap);
+      return inner.execute(input);
+    },
+    ...(inner.cancel ? { cancel: inner.cancel.bind(inner) } : {}),
+    ...(inner.killSwitch ? { killSwitch: inner.killSwitch.bind(inner) } : {}),
+    capabilities: inner.capabilities!.bind(inner),
+  };
+}
+
 interface RateWindow {
   startedAt: number;
   count: number;
@@ -227,6 +272,9 @@ export function createToolPlane(options: ServerOptions) {
   const evidenceIssuers = new Set(options.evidenceIssuers ?? []);
   if (options.evidenceToken && options.evidenceToken.length < 16) {
     throw new Error('evidenceToken must be at least 16 characters');
+  }
+  if (options.evidenceToken && options.evidenceToken === options.adminToken) {
+    throw new Error('evidenceToken must differ from adminToken');
   }
   const nowIso = () => (options.now ?? (() => new Date()))().toISOString();
 
@@ -414,6 +462,9 @@ export function createToolPlane(options: ServerOptions) {
   if (production && !options.toolAccess) {
     throw new Error('production requires the Core tool-permission check (POST /v1/tools/access/check): tools.execute must be decided by Core');
   }
+  if (production && !options.stateDir) {
+    throw new Error('production requires STATE_DIR: the audit log, evidence ledger and kill switch must survive a restart (in-memory state restarts released)');
+  }
   const runAuthorization = options.runAuthorization ?? {};
   const approveAuthorization = options.approveAuthorization ?? {};
   const approvalTtl = options.approvalTtlMs ?? DEFAULT_APPROVAL_TTL_MS;
@@ -423,7 +474,11 @@ export function createToolPlane(options: ServerOptions) {
   /** Approvers can be told apart from everyone else only by Core: a tool-permission check or explicit approver rules. */
   const approverRuleConfigured = Boolean(options.toolAccess) || Boolean(approveAuthorization.requiredPermission) || Boolean(approveAuthorization.allowedRoles?.length);
   const approvalsEnabled = Boolean(options.coreIdentity) && approverRuleConfigured;
-  const executor = options.executor ?? remoteExecutor(options);
+  const baseExecutor = options.executor ?? remoteExecutor(options);
+  if (production && !baseExecutor.capabilities) {
+    throw new Error('production requires an executor that reports its capabilities: nothing is dispatched to a runner whose isolation is unknown');
+  }
+  const executor = production ? preflightExecutor(baseExecutor) : baseExecutor;
 
   const orchestrator = new Orchestrator({
     registry,
@@ -616,12 +671,14 @@ export function createToolPlane(options: ServerOptions) {
   async function capabilities() {
     let runner: Record<string, unknown>;
     let runnerTiers: Record<string, { runs: boolean; boundary: string | null; reason?: string }> | null = null;
+    let runnerProduction: boolean | null = null;
     if (!options.runnerUrl && !options.executor) runner = { configured: false, reachable: false, error: 'no runner configured' };
     else if (!executor.capabilities) runner = { configured: true, reachable: false, error: 'executor reports no capabilities' };
     else {
       try {
         const caps = await executor.capabilities();
         runnerTiers = caps.tiers;
+        runnerProduction = caps.production;
         runner = { configured: true, reachable: true, capabilities: caps };
       } catch (error) {
         runner = { configured: true, reachable: false, error: (error as Error).message };
@@ -636,6 +693,7 @@ export function createToolPlane(options: ServerOptions) {
       const tier = runnerTiers?.[risk];
       if (!tier) reasons.push('runner capabilities unknown');
       else if (!tier.runs) reasons.push(`runner refuses ${risk}: ${tier.reason ?? 'no reason given'}`);
+      else if (production && runnerProduction !== true) reasons.push('runner is not in production posture');
       else if (production && !(risk === 'critical' ? tier.boundary === 'vm' : tier.boundary === 'namespace-sandbox' || tier.boundary === 'vm')) {
         reasons.push(`${risk} requires ${REQUIRED_BOUNDARY[risk]} in production; runner provides ${tier.boundary ?? 'nothing'}`);
       }
@@ -778,7 +836,10 @@ export function createToolPlane(options: ServerOptions) {
               'EVIDENCE_NOT_ACCEPTED_HERE',
             );
           }
-          if (role !== 'evidence' && role !== 'admin') {
+          // Only the pipeline credential: the control (admin) token must not
+          // be able to self-certify a scan/install/health result for a tool it
+          // also promotes (separation of duties).
+          if (role !== 'evidence') {
             throw new HttpError('machine evidence needs the ingestion pipeline credential', 403, 'FORBIDDEN');
           }
           if (!evidenceIssuers.has(body.issuer)) {
@@ -1089,6 +1150,26 @@ export function createToolPlane(options: ServerOptions) {
   return { server, ledger, registry, orchestrator, options, audit, approvals, killSwitch, initialRunnerSignal };
 }
 
+/**
+ * `EVIDENCE_TOKEN` / `EVIDENCE_ISSUERS` (docs/INGESTION_RUNBOOK.md): the
+ * ingestion pipeline credential and the issuer names it may attest. Unset:
+ * machine evidence cannot be posted over HTTP at all. A token without issuers
+ * would accept nothing, so it is refused as a configuration error.
+ */
+export function evidencePipelineFromEnv(env: NodeJS.ProcessEnv): Pick<ServerOptions, 'evidenceToken' | 'evidenceIssuers'> {
+  const token = env.EVIDENCE_TOKEN;
+  const issuers = env.EVIDENCE_ISSUERS?.split(',').map((entry) => entry.trim()).filter(Boolean) ?? [];
+  if (!token) {
+    if (issuers.length > 0) throw new Error('EVIDENCE_ISSUERS is set without EVIDENCE_TOKEN');
+    return {};
+  }
+  if (issuers.length === 0) throw new Error('EVIDENCE_TOKEN is set without EVIDENCE_ISSUERS: no issuer could be attested');
+  for (const other of ['TOOL_PLANE_TOKEN', 'RUNNER_TOKEN']) {
+    if (env[other] && env[other] === token) throw new Error(`EVIDENCE_TOKEN must not equal ${other}`);
+  }
+  return { evidenceToken: token, evidenceIssuers: issuers };
+}
+
 const isMain = process.argv[1]?.endsWith('server.ts') || process.argv[1]?.endsWith('server.js');
 if (isMain) {
   const port = Number(process.env.PORT ?? 8095);
@@ -1134,6 +1215,7 @@ if (isMain) {
     runnerToken: process.env.RUNNER_TOKEN,
     stateDir: process.env.STATE_DIR,
     operators: process.env.OPERATORS?.split(',').map((entry) => entry.trim()).filter(Boolean),
+    ...evidencePipelineFromEnv(process.env),
     });
   } catch (error) {
     process.stderr.write(`${JSON.stringify({ msg: 'tool-plane refused to start', error: (error as Error).message })}\n`);

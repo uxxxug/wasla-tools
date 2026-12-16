@@ -3,6 +3,35 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-16 — Production posture fails closed: durable state, dispatch preflight, pipeline-only machine evidence
+
+- Audit of `main` f3ca8d6 (`src/server.ts`):
+  - Production started without `STATE_DIR` (only Core verifier and tool-access were required):
+    audit log, ledger and kill switch in memory; a restart came up with the kill switch released.
+  - The runner's isolation was checked only after a tool ran (`src/orchestrator.ts` `enforcementGaps`
+    on the result). A production plane pointed at a non-production runner (e.g.
+    `RUNNER_ALLOW_UNISOLATED=1` without `NODE_ENV=production`) dispatched the tool to the host; the
+    run was then marked failed, but the tool's effects had happened.
+  - Machine evidence (`scan`, `install`, `healthcheck`, …) was accepted from the admin token as well
+    as the pipeline token (`role !== 'evidence' && role !== 'admin'`), so the token that promotes a
+    tool could also attest its scan. And the entry point never read `EVIDENCE_TOKEN` /
+    `EVIDENCE_ISSUERS`, which `docs/INGESTION_RUNBOOK.md` documents (the runbook path did not work;
+    fail closed). The runbook's healthcheck `curl` had no `authorization` header.
+- Fix: production refuses to start without `STATE_DIR` and without an executor that reports
+  capabilities; `preflightExecutor` asks the runner before each dispatch and refuses
+  (`refused before dispatch: …`) unless `production: true`, runner kill switch released, tier runs
+  with the required boundary (`productionDispatchGap`); capabilities also report a non-production
+  runner as non-executable. Machine evidence only with the pipeline token;
+  `evidencePipelineFromEnv` wires `EVIDENCE_TOKEN`/`EVIDENCE_ISSUERS` (both or neither; token not
+  equal to `TOOL_PLANE_TOKEN`/`RUNNER_TOKEN`); `evidenceToken === adminToken` refused.
+- Tests: `tests/production-fail-closed.test.ts` (12) and `tests/server.test.ts` (admin token
+  refused for every machine kind). Mutations: removing the preflight fails 4 tests; removing the
+  `STATE_DIR` check fails 1; re-allowing the admin token fails 2; dropping the posture check fails 1.
+  Existing tests changed for the new requirement (not weakened): two production fixtures in
+  `tests/control-plane.test.ts` now pass a `stateDir` and mark the fake runner `production: true`;
+  the unnamed-issuer test in `tests/server.test.ts` posts with the pipeline token (it tests the
+  issuer check, which the admin token no longer reaches).
+
 ## 2026-12-16 — Risk register ids are unique and gated
 
 - Audit of `main` 31e24cac: `docs/RISK_REGISTER.md` had two `T-5` rows (line 6, guest memory

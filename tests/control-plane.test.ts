@@ -208,7 +208,8 @@ describe('Core-decided tool permissions (tools.execute)', () => {
 
   it('production refuses to start without the Core tool-permission check', () => {
     expect(() => createToolPlane({ adminToken: ADMIN, production: true, coreIdentity })).toThrow(/tools\/access\/check/);
-    expect(() => createToolPlane({ adminToken: ADMIN, production: true, coreIdentity, toolAccess })).not.toThrow();
+    // Production also needs durable state (tests/production-fail-closed.test.ts).
+    expect(() => createToolPlane({ adminToken: ADMIN, production: true, coreIdentity, toolAccess, stateDir: mkdtempSync(join(tmpdir(), 'plane-')) })).not.toThrow();
   });
 });
 
@@ -441,8 +442,9 @@ describe('capabilities', () => {
 
   it('in production requires the boundary each tier needs', async () => {
     const runner = fakeRunner();
+    runner.caps.production = true; // a production runner; a non-production one makes every tier non-executable
     runner.caps.tiers.medium = { runs: true, boundary: 'none' };
-    const { call } = await start({ production: true }, runner);
+    const { call } = await start({ production: true, stateDir: mkdtempSync(join(tmpdir(), 'plane-')) }, runner);
     const caps = (await call('/v1/capabilities')).body;
     expect(caps.tiers.medium.executable).toBe(false);
     expect(caps.tiers.medium.reasons.join(' ')).toMatch(/namespace-sandbox/);
