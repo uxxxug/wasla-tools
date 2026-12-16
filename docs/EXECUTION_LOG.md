@@ -3,6 +3,25 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-15 — Core pin d329b7d → ebfad78 (retires Core registry waiver)
+
+- `schemas/PIN.json` `commit` moved from `d329b7d7` to Core main `ebfad787`, and
+  `source`/`introducedBy` now name `waslah-app/core` (the old `uxxxug/wasla-core` name
+  only redirects). Historic run links below are left as recorded.
+- Reason: Core's cross-repository registry check reported this pin behind
+  `POST /v1/tools/access/check`, carried by a pin waiver in `contracts/registry.json`
+  that expires 2026-12-27.
+- Re-reviewed on `ebfad787` (YAML parse of `contracts/openapi/core-v1.yaml`, not grep):
+  `AuthenticatedPrincipal`, `Role`, `Permission` and `GET /v1/sessions/current` are
+  identical to `d329b7d`; `POST /v1/tools/access/check` request (`permission` required,
+  `organization_id`), response (`allowed`, `principal_id`, `permission` required) and
+  `ToolPermission` (`tools.execute`, `tools.approve`) match `consumesToolAccess`.
+  Vendored `contracts/tools/*.schema.json` are byte-identical (sha256 unchanged).
+- Local: Node 26.15.0, `tsc --noEmit` clean, `vitest run` 322 passed / 0 failed /
+  73 skipped (namespace, cgroup and KVM suites; no `/dev/kvm` in the audit sandbox),
+  `check:docs` passed. CI verdict on this PR.
+- Follow-up in Core: remove the `wasla-tools` pin waiver once this merges.
+
 ## 2026-12-15 — Review governance: `@xuuux-voox` is the sole code owner
 
 - Fact: `main` had no `CODEOWNERS` in `/`, `.github/` or `docs/`, so the ruleset's
