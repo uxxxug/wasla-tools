@@ -81,4 +81,35 @@ describe('malformed request targets', () => {
     expect(await raw(runner.server, 'GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n')).toMatch(/^HTTP\/1\.1 200 /);
     expect(unhandled).toEqual([]);
   });
+
+  // Found in the 2026-12-16 review of this PR: `null` (and any non-object) is
+  // valid JSON, so readJson returned it and the handler read `.toolId` /
+  // `.engaged` off it — a TypeError out of the async handler that stopped the
+  // runner process (reproduced against the built dist/ on main beb703cc).
+  it('runner: answers 400 to a JSON body that is not an object and keeps serving', async () => {
+    for (const path of ['/v1/execute', '/v1/kill-switch']) {
+      for (const body of ['null', '[]', '1', '"x"']) {
+        const status = await raw(
+          runner.server,
+          `POST ${path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${RUNNER}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+        );
+        expect(status, `${path} ${body}`).toMatch(/^HTTP\/1\.1 400 /);
+      }
+    }
+    expect(runner.killSwitch().engaged).toBe(false);
+    expect(await raw(runner.server, 'GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n')).toMatch(/^HTTP\/1\.1 200 /);
+    expect(unhandled).toEqual([]);
+  });
+
+  it('control plane: a JSON body that is not an object is a 4xx, never a crash', async () => {
+    for (const path of ['/v1/kill-switch', '/v1/approvals', '/v1/evidence', '/v1/tools', '/v1/plans']) {
+      const status = await raw(
+        plane.server,
+        `POST ${path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${ADMIN}\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull`,
+      );
+      expect(status, path).toMatch(/^HTTP\/1\.1 4\d\d /);
+    }
+    expect(await raw(plane.server, 'GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n')).toMatch(/^HTTP\/1\.1 200 /);
+    expect(unhandled).toEqual([]);
+  });
 });

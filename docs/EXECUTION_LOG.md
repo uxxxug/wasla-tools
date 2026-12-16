@@ -15,6 +15,14 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
 - Tests: `tests/http-malformed-target.test.ts` (2) sends the raw requests, asserts a 400, a
   following `/healthz` 200 and no unhandled rejection. Mutation: reverting either source
   change makes its test fail (request unanswered).
+- Review 2026-12-16 (main beb703cc), added to this PR: the runner handler had no catch at all,
+  and `readJson` returns `null` for the body `null`; `POST /v1/execute` and
+  `POST /v1/kill-switch` then read `.toolId` / `.engaged` off `null` and the runner process
+  exited (reproduced with the built `dist/runner/http.js`, Node 20.20.2). Fix: a non-object
+  JSON body is a 400, and both servers wrap their async handler so anything that still
+  escapes is answered 500 (or the one connection is dropped) instead of killing the process.
+  Tests: two more cases (runner: `null`/`[]`/`1`/`"x"` on both routes; plane: `null` on five
+  POST routes). Mutation: reverting `src/runner/http.ts` fails the runner case.
 
 ## 2026-12-16 — CI runs on Merge Queue refs (`merge_group`)
 
