@@ -52,7 +52,7 @@ src/store.ts            atomic state snapshot; verified restore
 src/runner/local.ts     real local executor: hard timeout, scrubbed env, output cap
 src/runner/http.ts      authenticated runner endpoint
 src/runner/sandbox.ts   bubblewrap sandbox runner: namespaces, seccomp, cgroups, egress proxy
-src/runner/seccomp.ts   custom seccomp deny-list compiled to cBPF for bwrap --seccomp
+src/runner/seccomp.ts   custom seccomp deny-list with a closed tail (unreviewed syscall numbers ENOSYS), cBPF for bwrap --seccomp
 src/runner/cgroup.ts    per-run cgroup v2 limits/accounting (memory, pids, cpu, io.max), fail-closed probe
 src/runner/rlimit.ts    RLIMIT_DATA without a cgroup: memoryMb + measured interpreter reservation
 src/runner/egress.ts    CONNECT proxy enforcing the egress allowlist (public addresses only)

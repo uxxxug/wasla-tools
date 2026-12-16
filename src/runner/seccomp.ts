@@ -21,7 +21,19 @@
  *     build a new user namespace and regain capabilities inside it;
  *  4. returns ENOSYS for `clone3` (its flags live behind a pointer a cBPF
  *     filter cannot read; libc falls back to `clone`, which step 3 checks);
- *  5. allows everything else.
+ *  5. returns ENOSYS for every syscall number above `LAST_REVIEWED_X86_64`,
+ *     so a syscall added by a newer kernel is not allowed before it has been
+ *     reviewed here (libc treats ENOSYS as "not available" and falls back);
+ *  6. allows everything else.
+ *
+ * Why a deny-list with a closed tail and not a full allow-list: the runner
+ * executes arbitrary interpreters (node, python, shells) whose syscall needs
+ * vary by libc and runtime version; an allow-list would break them in ways
+ * that only show up at run time. The reviewed range 0..LAST_REVIEWED_X86_64 is
+ * what Docker's default profile also allows minus its explicit denials, and
+ * every denial of Docker's default profile that exists on x86_64 is here
+ * (see `docs/TOOL_PLANE.md`, seccomp). Namespaces, dropped capabilities,
+ * no_new_privs, cgroups and the network namespace are the other layers.
  *
  * Unsupported architectures get no profile, and the runner refuses to start
  * a sandbox without one (fail closed).
@@ -123,8 +135,19 @@ export const DENIED_X86_64: Record<string, number> = {
   fsconfig: 431,
   fsmount: 432,
   fspick: 433,
+  migrate_pages: 256,
+  pidfd_getfd: 438,
+  process_madvise: 440,
   mount_setattr: 442,
+  quotactl_fd: 443,
+  open_tree_attr: 467,
 };
+
+/**
+ * Highest x86_64 syscall number reviewed for this profile (`open_tree_attr`,
+ * Linux 6.15). Anything above is answered ENOSYS until it is reviewed.
+ */
+export const LAST_REVIEWED_X86_64 = 467;
 
 const SYS_CLONE_X86_64 = 56;
 const SYS_CLONE3_X86_64 = 435;
@@ -170,6 +193,8 @@ export function compileX86_64(): Insn[] {
     stmt(BPF_LD_W_ABS, OFF_NR),
     jump(BPF_JMP_JGE_K, X32_SYSCALL_BIT, 0, 1),
     stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS),
+    jump(BPF_JMP_JGE_K, LAST_REVIEWED_X86_64 + 1, 0, 1),
+    errno(ENOSYS),
   ];
   for (const nr of Object.values(DENIED_X86_64)) {
     insns.push(jump(BPF_JMP_JEQ_K, nr, 0, 1), errno(EPERM));
@@ -191,11 +216,11 @@ export function seccompProfile(arch: string = process.arch): SeccompProfile | nu
   if (arch !== 'x64') return null;
   const program = encode(compileX86_64());
   return {
-    name: 'wasla-tools-default/v1',
+    name: 'wasla-tools-default/v2',
     arch: 'x86_64',
     program,
     digest: `sha256:${createHash('sha256').update(program).digest('hex')}`,
-    denied: [...Object.keys(DENIED_X86_64), 'clone(namespace flags)', 'clone3(ENOSYS)'],
+    denied: [...Object.keys(DENIED_X86_64), 'clone(namespace flags)', 'clone3(ENOSYS)', `nr>${LAST_REVIEWED_X86_64}(ENOSYS)`],
   };
 }
 

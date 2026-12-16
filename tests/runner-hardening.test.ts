@@ -14,6 +14,7 @@ import {
   AUDIT_ARCH_X86_64,
   CLONE_NS_FLAGS,
   DENIED_X86_64,
+  LAST_REVIEWED_X86_64,
   ENOSYS,
   EPERM,
   evaluate,
@@ -50,6 +51,28 @@ describe('seccomp profile (compiled cBPF, evaluated)', () => {
     for (const flag of [0x00020000, 0x02000000, 0x04000000, 0x08000000, 0x10000000, 0x20000000, 0x40000000]) {
       expect(CLONE_NS_FLAGS & flag).toBe(flag);
       expect(run(56, [17 | flag])).toBe(SECCOMP_RET_ERRNO | EPERM);
+    }
+  });
+
+  it('answers syscalls newer than the reviewed table with ENOSYS (closed tail)', () => {
+    // Before: a syscall added by a newer kernel was allowed by default.
+    expect(LAST_REVIEWED_X86_64).toBe(467);
+    for (const nr of [468, 469, 470, 500, 1000, 0x3fffffff]) expect(run(nr), String(nr)).toBe(SECCOMP_RET_ERRNO | ENOSYS);
+    // The reviewed range stays as reviewed: allowed, unless listed.
+    for (const nr of [436 /* close_range */, 439 /* faccessat2 */, 441 /* epoll_pwait2 */, 452 /* fchmodat2 */, 462 /* mseal */]) {
+      expect(run(nr), String(nr)).toBe(SECCOMP_RET_ALLOW);
+    }
+    expect(run(LAST_REVIEWED_X86_64)).toBe(SECCOMP_RET_ERRNO | EPERM); // open_tree_attr is denied, not ENOSYS
+  });
+
+  it('denies every x86_64 syscall Docker\'s default profile denies (ptrace/mount/NUMA-migration class)', () => {
+    // Docker (moby) default profile denials that exist on x86_64, plus the
+    // cross-process and mount-API syscalls added after it was written.
+    const docker = ['acct', 'add_key', 'bpf', 'clock_adjtime', 'clock_settime', 'create_module', 'delete_module', 'finit_module', 'get_kernel_syms', 'init_module', 'ioperm', 'iopl', 'kcmp', 'kexec_file_load', 'kexec_load', 'keyctl', 'lookup_dcookie', 'mount', 'move_pages', 'name_to_handle_at', 'nfsservctl', 'open_by_handle_at', 'perf_event_open', 'pivot_root', 'process_vm_readv', 'process_vm_writev', 'ptrace', 'query_module', 'quotactl', 'reboot', 'request_key', 'setns', 'settimeofday', 'swapoff', 'swapon', 'sysfs', '_sysctl', 'umount2', 'unshare', 'uselib', 'userfaultfd', 'ustat'];
+    const later = ['migrate_pages', 'pidfd_getfd', 'process_madvise', 'quotactl_fd', 'open_tree', 'move_mount', 'fsopen', 'fsconfig', 'fsmount', 'fspick', 'mount_setattr', 'open_tree_attr', 'io_uring_setup', 'io_uring_enter', 'io_uring_register'];
+    for (const name of [...docker, ...later]) {
+      expect(DENIED_X86_64[name], name).toBeDefined();
+      expect(run(DENIED_X86_64[name]!), name).toBe(SECCOMP_RET_ERRNO | EPERM);
     }
   });
 

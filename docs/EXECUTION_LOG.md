@@ -3,6 +3,30 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-16 — seccomp: closed tail for unreviewed syscalls, deny-list gaps filled
+
+- Assessment of `main` f3ca8d6 (`src/runner/seccomp.ts`): the profile is a deny-list ending in
+  "allow everything else". Two concrete gaps:
+  1. any syscall number above the table (a syscall added by a newer host kernel) was allowed
+     before anyone reviewed it;
+  2. cross-process and mount-API syscalls added after the table were missing: `pidfd_getfd`
+     (copy another process's fd), `process_madvise`, `migrate_pages` (siblings of the denied
+     `process_vm_*` / `move_pages`), `quotactl_fd` (sibling of the denied `quotactl`), and
+     `open_tree_attr`.
+- Decision: keep a deny-list for the reviewed range rather than a full allow-list. The runner
+  executes arbitrary interpreters whose syscall needs vary by libc/runtime version, so an
+  allow-list breaks at run time in ways CI cannot cover. Close the open-ended part instead.
+  Every x86_64 denial of Docker's default profile is in the table (asserted by a test).
+- Fix: numbers above `LAST_REVIEWED_X86_64` (467, `open_tree_attr`, Linux 6.15) ⇒ ENOSYS (libc
+  falls back), the five syscalls above ⇒ EPERM, profile renamed `wasla-tools-default/v2` (its
+  digest in execution evidence changes accordingly).
+- Not done (left allowed, documented): `personality` argument filtering and the NUMA policy
+  calls (`mbind`, `set_mempolicy`, `get_mempolicy`), which Docker gates on capabilities. They
+  only affect the caller's own process.
+- Tests: `tests/runner-hardening.test.ts` (+2): closed tail (468…0x3fffffff ⇒ ENOSYS, the
+  reviewed range unchanged) and the Docker/added denial list. Both fail on the previous profile.
+  The kernel integration tests (real bwrap, node inside the sandbox) pass with v2.
+
 ## 2026-12-16 — Risk register ids are unique and gated
 
 - Audit of `main` 31e24cac: `docs/RISK_REGISTER.md` had two `T-5` rows (line 6, guest memory
