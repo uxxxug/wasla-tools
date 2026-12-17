@@ -11,6 +11,7 @@ npm run typecheck
 npm test          # 395 tests; real-KVM and cgroup-delegation tests skip without /dev/kvm or a delegated cgroup (CI runs them)
 npm run test:kvm  # real Firecracker microVMs (needs /dev/kvm, RUNNER_GUEST_DIR, RUNNER_VM_CGROUP_PARENT)
 npm run check:docs
+eval "$(scripts/s3-objectlock-local.sh start)" && WASLA_REQUIRE_S3=1 npx vitest run tests/evidence-store-s3.test.ts  # local S3 Object Lock server
 ```
 
 ## Why it exists
@@ -34,6 +35,7 @@ against the reviewed artifact digest.
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | What is done, in progress and next for the tool plane |
 | [`docs/EXECUTION_LOG.md`](docs/EXECUTION_LOG.md) | Dated record of merged batches with PRs and CI runs |
 | [`docs/RISK_REGISTER.md`](docs/RISK_REGISTER.md) | Open risks, owner, mitigation and status |
+| [`docs/EVIDENCE_STORAGE.md`](docs/EVIDENCE_STORAGE.md) | Evidence/audit storage to two independent destinations (WASLA host + S3 Object Lock WORM); health, keys, retention configuration without a default |
 
 ## Layout
 
@@ -49,6 +51,7 @@ src/control.ts          kill switch and human approvals (bound, expiring, single
 src/server.ts           authenticated HTTP surface; execution refused without a runner
 src/validate.ts         manifest gate (contract + cross-field rules)
 src/store.ts            atomic state snapshot; verified restore
+src/evidence-store/     evidence/audit objects to two destinations: WASLA host dir + S3 Object Lock (WORM); per-destination receipts and health
 src/runner/local.ts     real local executor: hard timeout, scrubbed env, output cap
 src/runner/http.ts      authenticated runner endpoint
 src/runner/sandbox.ts   bubblewrap sandbox runner: namespaces, seccomp, cgroups, egress proxy

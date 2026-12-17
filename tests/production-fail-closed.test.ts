@@ -31,7 +31,7 @@ function attestingRunner() {
 }
 
 async function runOnce(runner: ReturnType<typeof fakeRunner>) {
-  const { plane, call, planFor } = await start({ production: true, stateDir: dir() }, runner);
+  const { plane, call, planFor } = await start({ production: true, stateDir: dir(), evidenceStoreOptOut: true }, runner);
   promote(plane.registry, plane.ledger, manifest());
   const r = await call(`/v1/plans/${await planFor()}/runs`, { body: {}, as: carol });
   return r;
@@ -41,13 +41,13 @@ describe('production start refusals', () => {
   it('refuses to start without STATE_DIR', async () => {
     const { coreIdentity, toolAccess } = (await start()).plane.options as Required<Parameters<typeof createToolPlane>[0]>;
     expect(() => createToolPlane({ adminToken: ADMIN, production: true, coreIdentity, toolAccess })).toThrow(/production requires STATE_DIR/);
-    expect(() => createToolPlane({ adminToken: ADMIN, production: true, coreIdentity, toolAccess, stateDir: dir() })).not.toThrow();
+    expect(() => createToolPlane({ adminToken: ADMIN, production: true, coreIdentity, toolAccess, stateDir: dir(), evidenceStoreOptOut: true })).not.toThrow();
   });
 
   it('refuses an executor that cannot report its capabilities', async () => {
     const { coreIdentity, toolAccess } = (await start()).plane.options as Required<Parameters<typeof createToolPlane>[0]>;
     const blind: Executor = { async execute() { throw new Error('must not be called'); } };
-    expect(() => createToolPlane({ adminToken: ADMIN, production: true, coreIdentity, toolAccess, stateDir: dir(), executor: blind })).toThrow(/reports its capabilities/);
+    expect(() => createToolPlane({ adminToken: ADMIN, production: true, coreIdentity, toolAccess, stateDir: dir(), evidenceStoreOptOut: true, executor: blind })).toThrow(/reports its capabilities/);
   });
 
   it('refuses an evidence token equal to the admin token', () => {

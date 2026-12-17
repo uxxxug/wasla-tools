@@ -208,8 +208,8 @@ describe('Core-decided tool permissions (tools.execute)', () => {
 
   it('production refuses to start without the Core tool-permission check', () => {
     expect(() => createToolPlane({ adminToken: ADMIN, production: true, coreIdentity })).toThrow(/tools\/access\/check/);
-    // Production also needs durable state (tests/production-fail-closed.test.ts).
-    expect(() => createToolPlane({ adminToken: ADMIN, production: true, coreIdentity, toolAccess, stateDir: mkdtempSync(join(tmpdir(), 'plane-')) })).not.toThrow();
+    // Production also needs durable state (tests/production-fail-closed.test.ts) and the evidence store or its explicit opt-out.
+    expect(() => createToolPlane({ adminToken: ADMIN, production: true, coreIdentity, toolAccess, stateDir: mkdtempSync(join(tmpdir(), 'plane-')), evidenceStoreOptOut: true })).not.toThrow();
   });
 });
 
@@ -444,7 +444,7 @@ describe('capabilities', () => {
     const runner = fakeRunner();
     runner.caps.production = true; // a production runner; a non-production one makes every tier non-executable
     runner.caps.tiers.medium = { runs: true, boundary: 'none' };
-    const { call } = await start({ production: true, stateDir: mkdtempSync(join(tmpdir(), 'plane-')) }, runner);
+    const { call } = await start({ production: true, stateDir: mkdtempSync(join(tmpdir(), 'plane-')), evidenceStoreOptOut: true }, runner);
     const caps = (await call('/v1/capabilities')).body;
     expect(caps.tiers.medium.executable).toBe(false);
     expect(caps.tiers.medium.reasons.join(' ')).toMatch(/namespace-sandbox/);
