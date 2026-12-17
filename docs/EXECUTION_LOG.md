@@ -24,6 +24,34 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
   100 000-entry tail found in bounded time (local ~7.6 s for the whole test incl. writing the log;
   the earlier paging loop ~12.7 s). With `main`'s `src/server.ts` the four recovery tests fail.
 
+## 2026-12-16 — Evidence store wired into the plane (directive §9.5)
+
+- Change: `src/evidence-store/replicator.ts` and `server.ts` wiring: background
+  replication of the evidence ledger and the audit chain, anchor check against the
+  WORM copy, `GET /v1/evidence-store/health`, production requires the store unless
+  `WASLA_EVIDENCE_STORE=off`. Store fixes: torn journal tail set aside, failed append
+  rolled back, `audit()` survives a throwing read, single-flight `retryPending()`,
+  unique spool temp names.
+- Tests: `tests/evidence-replication.test.ts` (20) and one end-to-end test in
+  `tests/evidence-store-s3.test.ts`, run locally against Versity Gateway v1.12.0
+  (release binary, not the pinned image) — 14 passed. Production provider: Unverified.
+
+## 2026-12-16 — Evidence storage to two independent destinations (directive §12)
+
+- Change: new `src/evidence-store/` — one `EvidenceDestination` interface (no delete),
+  a WASLA-host filesystem adapter, an S3 Object Lock (WORM) adapter written against
+  the S3 API (SigV4, no SDK), and `DualEvidenceStore` that writes both in parallel and
+  reports each destination separately (`complete` only when both acknowledged).
+  Retention is configuration with no default (`EVIDENCE_STORAGE.md` §5).
+- Tests: `tests/evidence-store.test.ts` (42, always run) and
+  `tests/evidence-store-s3.test.ts` (13) against a real S3-compatible server with
+  Object Lock (Versity Gateway v1.12.0, pinned by digest, loopback, random credentials),
+  new CI job `evidence store (S3 Object Lock, local gateway)` with `WASLA_REQUIRE_S3=1`.
+- Not done: wiring into `server.ts`; provider bucket, writer credential, host user and
+  retention values are owner actions. MinIO was not obtainable here (Docker Hub and
+  quay.io pulls refused, dl.min.io answers 410), so the real-server tests use Versity
+  Gateway. New risks T-13, T-14.
+
 ## 2026-12-16 — Risk register ids are unique and gated
 
 - Audit of `main` 31e24cac: `docs/RISK_REGISTER.md` had two `T-5` rows (line 6, guest memory

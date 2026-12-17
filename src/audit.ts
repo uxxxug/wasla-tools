@@ -51,7 +51,9 @@ export type AuditAction =
   | 'kill-switch.refused'
   | 'runner.signal-failed'
   /** Start-up or runtime recovery: a torn tail set aside, or audited changes the durable state does not contain. */
-  | 'audit.recovered';
+  | 'audit.recovered'
+  /** Evidence store (replicator): a destination copy missing/tampered/hidden, a conflict, or an audit anchor mismatch. */
+  | 'evidence-store.finding';
 
 export type AuditOutcome = 'accepted' | 'refused' | 'completed' | 'failed';
 
