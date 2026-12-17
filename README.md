@@ -11,6 +11,7 @@ npm run typecheck
 npm test          # 395 tests; real-KVM and cgroup-delegation tests skip without /dev/kvm or a delegated cgroup (CI runs them)
 npm run test:kvm  # real Firecracker microVMs (needs /dev/kvm, RUNNER_GUEST_DIR, RUNNER_VM_CGROUP_PARENT)
 npm run check:docs
+eval "$(scripts/s3-objectlock-local.sh start)" && WASLA_REQUIRE_S3=1 npx vitest run tests/evidence-store-s3.test.ts  # local S3 Object Lock server
 ```
 
 ## Why it exists
@@ -34,6 +35,7 @@ against the reviewed artifact digest.
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | What is done, in progress and next for the tool plane |
 | [`docs/EXECUTION_LOG.md`](docs/EXECUTION_LOG.md) | Dated record of merged batches with PRs and CI runs |
 | [`docs/RISK_REGISTER.md`](docs/RISK_REGISTER.md) | Open risks, owner, mitigation and status |
+| [`docs/EVIDENCE_STORAGE.md`](docs/EVIDENCE_STORAGE.md) | Evidence/audit storage to two independent destinations (WASLA host + S3 Object Lock WORM); health, keys, retention configuration without a default |
 
 ## Layout
 
@@ -49,6 +51,7 @@ src/control.ts          kill switch and human approvals (bound, expiring, single
 src/server.ts           authenticated HTTP surface; execution refused without a runner
 src/validate.ts         manifest gate (contract + cross-field rules)
 src/store.ts            atomic state snapshot; verified restore
+src/evidence-store/     evidence/audit objects to two destinations: WASLA host dir + S3 Object Lock (WORM); per-destination receipts and health
 src/runner/local.ts     real local executor: hard timeout, scrubbed env, output cap
 src/runner/http.ts      authenticated runner endpoint
 src/runner/sandbox.ts   bubblewrap sandbox runner: namespaces, seccomp, cgroups, egress proxy
@@ -118,6 +121,10 @@ Core and to the runner.
 | `TOOL_APPROVE_ROLES` | Additional Core roles an approver must hold (optional) |
 | `TOOL_ORGANIZATION_ID` | Organization (uuid) the tool permissions are checked against (optional) |
 | `TOOL_APPROVAL_TTL_MS` | Approval lifetime, 60000–86400000 (default 900000) |
+| `STATE_DIR` | Durable state (audit log, ledger, kill switch, approvals). Mandatory with `NODE_ENV=production`: the plane refuses to start without it |
+| `EVIDENCE_TOKEN`, `EVIDENCE_ISSUERS` | Ingestion pipeline credential (≥ 16 chars, not equal to `TOOL_PLANE_TOKEN` / `RUNNER_TOKEN`) and the comma-separated issuer names it may attest. Unset: machine evidence cannot be posted over HTTP. One without the other is refused. The control token can never post machine evidence |
+
+In production the plane also asks the runner for its capabilities **before every dispatch** and does not send the tool unless the runner reports `production: true`, its own kill switch released, and the boundary the tier needs (`namespace-sandbox`/`vm`; `vm` for `critical`). Unreachable capabilities refuse the dispatch.
 
 `schemas/PIN.json` records the `AuthenticatedPrincipal` shape at the pinned Core
 commit, and `tests/contract-parity.test.ts` holds the validator to it.

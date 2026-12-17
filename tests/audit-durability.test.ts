@@ -94,6 +94,23 @@ describe('audit log file faults', () => {
     expect(reopened.verify().ok).toBe(true);
   });
 
+  it('since(after) returns exactly seq after+1 … length for every boundary (no gap, no overlap, no cap)', () => {
+    const log = new AuditLog();
+    for (const size of [0, 1, 999, 1000, 1001, 2000, 2001]) {
+      while (log.length < size) log.append({ action: 'run.refused', outcome: 'refused', actor: { kind: 'admin-token' }, subject: `s-${log.length}`, detail: {} });
+      for (const after of [0, 1, 999, 1000, 1001, size - 1, size, size + 5, -3, 1.5]) {
+        const tail = log.since(after);
+        const first = Number.isInteger(after) && after > 0 ? after + 1 : 1;
+        expect(tail.map((entry) => entry.seq)).toEqual(Array.from({ length: Math.max(size - first + 1, 0) }, (_, i) => first + i));
+      }
+    }
+    // Copies: mutating the result does not touch the log.
+    const [one] = log.since(0);
+    one!.subject = 'tampered';
+    expect(log.at(1)!.subject).toBe('s-0');
+    expect(log.verify().ok).toBe(true);
+  });
+
   it('a torn final line (crash mid-write) is set aside on open, never silently dropped', () => {
     const dir = mkdtempSync(join(tmpdir(), 'audit-'));
     const file = join(dir, 'audit.log');
@@ -296,6 +313,111 @@ describe('write-ahead audit over HTTP: no state change without a durable entry',
     const again = await planeWith(dir);
     expect(again.plane.killSwitch.state()).toMatchObject({ engaged: true, reason: expect.stringMatching(/recovered: engage audited at entry \d+/) });
   });
+
+  it('an engage more than 1000 entries after the state mark is still re-applied on restart', async () => {
+    // Recovery used audit.list({ after, limit: 1000 }), which is capped at 1000:
+    // refused decisions do not write state.json, so 1000 of them between the
+    // mark and an engage hid the engage and the plane restarted released.
+    const dir = mkdtempSync(join(tmpdir(), 'plane-'));
+    const snap = { fail: false };
+    const p = await planeWith(dir, null, snap);
+    await p.call('/v1/kill-switch', { body: { engaged: false, reason: 'noop' }, as: bob }); // writes a first snapshot (the mark)
+    for (let i = 0; i < 1000; i += 1) {
+      p.plane.audit.append({ action: 'run.refused', outcome: 'refused', actor: { kind: 'admin-token' }, subject: `plan-${i}`, detail: { code: 'NO_SUCH_PLAN' } });
+    }
+    snap.fail = true;
+    const r = await p.call('/v1/kill-switch', { body: { engaged: true, reason: 'stop now' } });
+    expect(r.status).toBe(200);
+    expect(r.body.durable).toBe(false);
+    await stop();
+    snap.fail = false;
+    const again = await planeWith(dir);
+    expect(again.plane.killSwitch.state()).toMatchObject({ engaged: true, reason: expect.stringMatching(/recovered: engage audited at entry \d+/) });
+  });
+
+  it('an outbox entry already in the log after entry 1000 is not appended again on restart', async () => {
+    // The outbox de-duplication read audit.list({ after: 0, limit: 1000 }):
+    // an outbox entry that reached the log beyond entry 1000 (then a crash
+    // before state.json dropped it) was not seen and was appended twice.
+    const dir = mkdtempSync(join(tmpdir(), 'plane-'));
+    const p = await planeWith(dir);
+    await p.call('/v1/kill-switch', { body: { engaged: true, reason: 'drill' }, as: bob }); // first snapshot
+    await p.call('/v1/kill-switch', { body: { engaged: false, reason: 'drill over' }, as: bob });
+    expect(existsSync(join(dir, 'state.json'))).toBe(true);
+    await stop();
+    const file = join(dir, 'audit.log');
+    const log = new AuditLog({ file });
+    for (let i = 0; i < 1000; i += 1) {
+      log.append({ action: 'run.refused', outcome: 'refused', actor: { kind: 'admin-token' }, subject: `plan-${i}`, detail: { code: 'NO_SUCH_PLAN' } });
+    }
+    const queued = { action: 'run.finished' as const, outcome: 'failed' as const, actor: { kind: 'system' as const }, subject: 'run-x', detail: { status: 'failed', outboxId: 'outbox-beyond-1000' } };
+    log.append(queued);
+    expect(log.length).toBeGreaterThan(1000);
+    // state.json still holds the entry in its outbox: the crash came before the state write.
+    const statePath = join(dir, 'state.json');
+    const state = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
+    writeFileSync(statePath, JSON.stringify({ ...state, pendingAudit: [queued] }));
+    const again = await planeWith(dir);
+    const copies = again.plane.audit.list({ after: 0, limit: 1000 }).concat(again.plane.audit.list({ after: 1000, limit: 1000 }))
+      .filter((entry) => (entry.detail as { outboxId?: unknown } | undefined)?.outboxId === 'outbox-beyond-1000');
+    expect(copies).toHaveLength(1);
+    expect(again.plane.audit.verify().ok).toBe(true);
+  });
+
+  it('an engage beyond entry 1000 is re-applied even when the restart also sets aside a torn tail', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'plane-'));
+    const snap = { fail: false };
+    const p = await planeWith(dir, null, snap);
+    await p.call('/v1/kill-switch', { body: { engaged: false, reason: 'noop' }, as: bob });
+    for (let i = 0; i < 2500; i += 1) {
+      p.plane.audit.append({ action: 'run.refused', outcome: 'refused', actor: { kind: 'admin-token' }, subject: `plan-${i}`, detail: { code: 'NO_SUCH_PLAN' } });
+    }
+    snap.fail = true;
+    expect((await p.call('/v1/kill-switch', { body: { engaged: true, reason: 'stop now' } })).status).toBe(200);
+    await stop();
+    appendFileSync(join(dir, 'audit.log'), '{"seq":9999,"partial');
+    snap.fail = false;
+    const again = await planeWith(dir);
+    expect(again.plane.killSwitch.state()).toMatchObject({ engaged: true, reason: expect.stringMatching(/recovered: engage audited at entry \d+/) });
+    expect(again.plane.audit.verify().ok).toBe(true);
+    const recovered = again.plane.audit.since(2500).filter((entry) => entry.action === 'audit.recovered');
+    expect(recovered.map((entry) => (entry.detail as { kind?: string }).kind)).toContain('torn-tail');
+    // A second restart finds the engage durable and recovers nothing again.
+    const before = again.plane.audit.length;
+    await stop();
+    const third = await planeWith(dir);
+    expect(third.plane.killSwitch.state().engaged).toBe(true);
+    expect(third.plane.audit.since(before).filter((entry) => entry.action === 'audit.recovered')).toHaveLength(0);
+  });
+
+  it('recovery over a long log (100 000 entries after the mark) finds the engage at the end in bounded time', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'plane-'));
+    const snap = { fail: false };
+    const p = await planeWith(dir, null, snap);
+    await p.call('/v1/kill-switch', { body: { engaged: false, reason: 'noop' }, as: bob });
+    await stop();
+    // Append directly to the file (no fsync per entry) to keep the test fast; same chain format.
+    const log = new AuditLog({ file: join(dir, 'audit.log') });
+    const entries = log.since(0);
+    let prev = entries[entries.length - 1]!.hash;
+    const { entryHash } = await import('../src/audit.js');
+    const lines: string[] = [];
+    for (let seq = log.length + 1; seq <= log.length + 100_000; seq += 1) {
+      const body = { seq, at: '2026-12-16T00:00:00.000Z', action: 'run.refused', outcome: 'refused', actor: { kind: 'admin-token' }, subject: `plan-${seq}`, detail: { code: 'NO_SUCH_PLAN' }, prevHash: prev };
+      const hash = entryHash(body as never);
+      lines.push(JSON.stringify({ ...body, hash }));
+      prev = hash;
+    }
+    appendFileSync(join(dir, 'audit.log'), lines.join('\n') + '\n');
+    const big = new AuditLog({ file: join(dir, 'audit.log') });
+    expect(big.verify().ok).toBe(true);
+    big.append({ action: 'kill-switch.engaged', outcome: 'accepted', actor: { kind: 'admin-token' }, subject: 'kill-switch', detail: { reason: 'late engage' } });
+    const t0 = Date.now();
+    const again = await planeWith(dir);
+    const elapsed = Date.now() - t0;
+    expect(again.plane.killSwitch.state()).toMatchObject({ engaged: true });
+    expect(elapsed).toBeLessThan(30_000);
+  }, 120_000);
 
   it('approval consumption is audited before it is used; if the log fails the tool does not run', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'plane-'));

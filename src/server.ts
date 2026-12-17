@@ -44,8 +44,9 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { TaskSpec, ToolManifest } from './contracts.js';
 import { EvidenceLedger, type EvidenceKind } from './evidence.js';
+import { EvidenceReplicator, evidenceStoreFromEnv, type DualEvidenceStore, type ReplicatorFinding } from './evidence-store/index.js';
 import { ToolRegistry } from './registry.js';
-import { Orchestrator, type Executor } from './orchestrator.js';
+import { Orchestrator, type Executor, type RunnerCapabilities } from './orchestrator.js';
 import { isolationProfile } from './policy.js';
 import { planInstall, supportedKinds } from './adapters/index.js';
 import { manifestProblems } from './validate.js';
@@ -140,6 +141,17 @@ export interface ServerOptions {
    * a failed fsync or a crash between the audit entry and the state.
    */
   faults?: { auditFs?: Partial<AuditFs>; beforeSnapshotSave?: () => void };
+  /**
+   * Off-host evidence storage (`docs/EVIDENCE_STORAGE.md`): every committed
+   * evidence record and every audit entry is replicated in the background to
+   * each destination, and re-read on a schedule. Mandatory in production
+   * unless `evidenceStoreOptOut` says, explicitly, that it is not used.
+   */
+  evidenceStore?: DualEvidenceStore;
+  /** Production without an evidence store (an owner decision); reported by capabilities. */
+  evidenceStoreOptOut?: boolean;
+  /** Replicator schedule. Default 30 s; `auditEvery` default 10 ticks; `autoStart` default true. */
+  evidenceReplication?: { intervalMs?: number; auditEvery?: number; autoStart?: boolean };
 }
 
 /** Audited actions whose `accepted` entry describes a change to the durable state (`state.json`). */
@@ -211,6 +223,51 @@ function remoteExecutor(options: ServerOptions): Executor {
   });
 }
 
+const PRODUCTION_BOUNDARY: Record<RiskClass, ReadonlyArray<'namespace-sandbox' | 'vm'>> = {
+  low: ['namespace-sandbox', 'vm'],
+  medium: ['namespace-sandbox', 'vm'],
+  high: ['namespace-sandbox', 'vm'],
+  critical: ['vm'],
+};
+
+/** Why a production plane must not dispatch a tool of `risk` to a runner reporting `caps`; null when it may. */
+export function productionDispatchGap(caps: RunnerCapabilities, risk: RiskClass): string | null {
+  if (caps.production !== true) return `runner ${caps.runner} is not in production posture`;
+  if (caps.killSwitch?.engaged) return `runner ${caps.runner} kill switch is engaged`;
+  const tier = caps.tiers[risk];
+  if (!tier || !tier.runs) return `runner ${caps.runner} refuses ${risk}${tier?.reason ? `: ${tier.reason}` : ''}`;
+  if (!tier.boundary || !PRODUCTION_BOUNDARY[risk].includes(tier.boundary as 'namespace-sandbox' | 'vm')) {
+    return `${risk} requires ${PRODUCTION_BOUNDARY[risk].join(' or ')}; runner ${caps.runner} offers ${tier.boundary ?? 'nothing'}`;
+  }
+  return null;
+}
+
+/**
+ * Production: ask the runner what it enforces BEFORE dispatching. The
+ * attested enforcement is still checked after the run (orchestrator), but a
+ * tool that ran on a host without the required boundary has already had its
+ * effects; this refuses the dispatch instead. Unknown capabilities refuse.
+ */
+function preflightExecutor(inner: Executor): Executor {
+  const refused = (detail: string) => ({ ok: false, detail: `refused before dispatch: ${detail}`, measuredDigest: '', durationMs: 0 });
+  return {
+    async execute(input) {
+      let caps: RunnerCapabilities;
+      try {
+        caps = await inner.capabilities!();
+      } catch (error) {
+        return refused(`runner capabilities unavailable (${(error as Error).message})`);
+      }
+      const gap = productionDispatchGap(caps, input.isolation.risk);
+      if (gap) return refused(gap);
+      return inner.execute(input);
+    },
+    ...(inner.cancel ? { cancel: inner.cancel.bind(inner) } : {}),
+    ...(inner.killSwitch ? { killSwitch: inner.killSwitch.bind(inner) } : {}),
+    capabilities: inner.capabilities!.bind(inner),
+  };
+}
+
 interface RateWindow {
   startedAt: number;
   count: number;
@@ -227,6 +284,9 @@ export function createToolPlane(options: ServerOptions) {
   const evidenceIssuers = new Set(options.evidenceIssuers ?? []);
   if (options.evidenceToken && options.evidenceToken.length < 16) {
     throw new Error('evidenceToken must be at least 16 characters');
+  }
+  if (options.evidenceToken && options.evidenceToken === options.adminToken) {
+    throw new Error('evidenceToken must differ from adminToken');
   }
   const nowIso = () => (options.now ?? (() => new Date()))().toISOString();
 
@@ -355,6 +415,24 @@ export function createToolPlane(options: ServerOptions) {
     }
   }
 
+  /**
+   * Every entry with `seq > after` — the whole tail, not `AuditLog.list`'s
+   * first 1000. Recovery must see it all: an engage audited 1001 entries after
+   * the state mark must still be re-applied (stopping is the safe side).
+   * The result is checked to be contiguous (`after + 1` … `audit.length`):
+   * no gap, no overlap; a mismatch stops start-up instead of recovering from
+   * a partial view.
+   */
+  function entriesAfter(after: number): AuditEntry[] {
+    const tail = audit.since(after);
+    const first = Math.max(after, 0) + 1;
+    for (const [i, entry] of tail.entries()) {
+      if (entry.seq !== first + i) throw new Error(`audit recovery: entry ${first + i} expected, found seq ${entry.seq}`);
+    }
+    if (first + tail.length - 1 !== Math.max(audit.length, after)) throw new Error(`audit recovery: tail ends at ${first + tail.length - 1}, log length ${audit.length}`);
+    return tail;
+  }
+
   // ------------------------------------------------------------- recovery
   {
     const mark = snapshot?.audit;
@@ -368,14 +446,14 @@ export function createToolPlane(options: ServerOptions) {
     }
     // No mark: a snapshot from before marks existed (nothing to compare), or no snapshot at all (nothing was ever durable).
     const from = mark ? mark.seq : snapshot ? audit.length : 0;
-    const notApplied = audit.list({ after: from, limit: 1000 }).filter((entry) => entry.outcome === 'accepted' && STATE_CHANGING.has(entry.action));
+    const notApplied = entriesAfter(from).filter((entry) => entry.outcome === 'accepted' && STATE_CHANGING.has(entry.action));
     let recovered = false;
     if (audit.recovery.tornTail) {
       record({ action: 'audit.recovered', outcome: 'completed', actor: { kind: 'system' }, subject: 'audit-log', detail: { kind: 'torn-tail', ...audit.recovery.tornTail } });
       recovered = true;
     }
     // Outbox entries already in the log (appended, then a crash before state.json dropped them) are not appended twice.
-    const seenOutbox = new Set(audit.list({ after: 0, limit: 1000 }).map((entry) => (entry.detail as { outboxId?: unknown } | undefined)?.outboxId).filter(Boolean));
+    const seenOutbox = new Set(entriesAfter(0).map((entry) => (entry.detail as { outboxId?: unknown } | undefined)?.outboxId).filter(Boolean));
     for (let i = pendingAudit.length - 1; i >= 0; i -= 1) {
       if (seenOutbox.has((pendingAudit[i]!.detail as { outboxId?: unknown } | undefined)?.outboxId)) pendingAudit.splice(i, 1);
     }
@@ -414,6 +492,27 @@ export function createToolPlane(options: ServerOptions) {
   if (production && !options.toolAccess) {
     throw new Error('production requires the Core tool-permission check (POST /v1/tools/access/check): tools.execute must be decided by Core');
   }
+  if (production && !options.stateDir) {
+    throw new Error('production requires STATE_DIR: the audit log, evidence ledger and kill switch must survive a restart (in-memory state restarts released)');
+  }
+  if (production && !options.evidenceStore && !options.evidenceStoreOptOut) {
+    throw new Error('production requires the evidence store (WASLA_EVIDENCE_*), or an explicit opt-out (WASLA_EVIDENCE_STORE=off): evidence must not live on this host only');
+  }
+  if (options.evidenceStore && options.evidenceStoreOptOut) throw new Error('evidenceStore and evidenceStoreOptOut are mutually exclusive');
+  const replicator = options.evidenceStore
+    ? new EvidenceReplicator({
+        store: options.evidenceStore,
+        ledger,
+        audit,
+        report: (finding: ReplicatorFinding) => {
+          recordOrQueue({ action: 'evidence-store.finding', outcome: 'failed', actor: { kind: 'system' }, subject: finding.digest ?? finding.destination ?? 'evidence-store', detail: { ...finding } });
+          process.stderr.write(`${JSON.stringify({ msg: 'evidence-store finding', ...finding })}\n`);
+        },
+        ...(options.evidenceReplication?.intervalMs ? { intervalMs: options.evidenceReplication.intervalMs } : {}),
+        ...(options.evidenceReplication?.auditEvery ? { auditEvery: options.evidenceReplication.auditEvery } : {}),
+        ...(options.now ? { now: options.now } : {}),
+      })
+    : null;
   const runAuthorization = options.runAuthorization ?? {};
   const approveAuthorization = options.approveAuthorization ?? {};
   const approvalTtl = options.approvalTtlMs ?? DEFAULT_APPROVAL_TTL_MS;
@@ -423,7 +522,11 @@ export function createToolPlane(options: ServerOptions) {
   /** Approvers can be told apart from everyone else only by Core: a tool-permission check or explicit approver rules. */
   const approverRuleConfigured = Boolean(options.toolAccess) || Boolean(approveAuthorization.requiredPermission) || Boolean(approveAuthorization.allowedRoles?.length);
   const approvalsEnabled = Boolean(options.coreIdentity) && approverRuleConfigured;
-  const executor = options.executor ?? remoteExecutor(options);
+  const baseExecutor = options.executor ?? remoteExecutor(options);
+  if (production && !baseExecutor.capabilities) {
+    throw new Error('production requires an executor that reports its capabilities: nothing is dispatched to a runner whose isolation is unknown');
+  }
+  const executor = production ? preflightExecutor(baseExecutor) : baseExecutor;
 
   const orchestrator = new Orchestrator({
     registry,
@@ -616,12 +719,14 @@ export function createToolPlane(options: ServerOptions) {
   async function capabilities() {
     let runner: Record<string, unknown>;
     let runnerTiers: Record<string, { runs: boolean; boundary: string | null; reason?: string }> | null = null;
+    let runnerProduction: boolean | null = null;
     if (!options.runnerUrl && !options.executor) runner = { configured: false, reachable: false, error: 'no runner configured' };
     else if (!executor.capabilities) runner = { configured: true, reachable: false, error: 'executor reports no capabilities' };
     else {
       try {
         const caps = await executor.capabilities();
         runnerTiers = caps.tiers;
+        runnerProduction = caps.production;
         runner = { configured: true, reachable: true, capabilities: caps };
       } catch (error) {
         runner = { configured: true, reachable: false, error: (error as Error).message };
@@ -636,6 +741,7 @@ export function createToolPlane(options: ServerOptions) {
       const tier = runnerTiers?.[risk];
       if (!tier) reasons.push('runner capabilities unknown');
       else if (!tier.runs) reasons.push(`runner refuses ${risk}: ${tier.reason ?? 'no reason given'}`);
+      else if (production && runnerProduction !== true) reasons.push('runner is not in production posture');
       else if (production && !(risk === 'critical' ? tier.boundary === 'vm' : tier.boundary === 'namespace-sandbox' || tier.boundary === 'vm')) {
         reasons.push(`${risk} requires ${REQUIRED_BOUNDARY[risk]} in production; runner provides ${tier.boundary ?? 'nothing'}`);
       }
@@ -657,6 +763,9 @@ export function createToolPlane(options: ServerOptions) {
       cancel: { supported: true, runnerCancel: Boolean(executor.cancel) },
       audit: { entries: audit.length, head: audit.head(), persistent: Boolean(options.stateDir), pending: pendingAudit.length, failure: audit.failure },
       durability: { degraded: degraded ? { ...degraded } : null, writable: !degraded && !audit.failure },
+      evidenceStore: replicator
+        ? { configured: true, optedOut: false, anchoredTo: replicator.anchoredTo(), ...replicator.status() }
+        : { configured: false, optedOut: Boolean(options.evidenceStoreOptOut) },
       runner,
       tiers,
       activeRuns: orchestrator.activeRunIds().length,
@@ -793,7 +902,10 @@ export function createToolPlane(options: ServerOptions) {
               'EVIDENCE_NOT_ACCEPTED_HERE',
             );
           }
-          if (role !== 'evidence' && role !== 'admin') {
+          // Only the pipeline credential: the control (admin) token must not
+          // be able to self-certify a scan/install/health result for a tool it
+          // also promotes (separation of duties).
+          if (role !== 'evidence') {
             throw new HttpError('machine evidence needs the ingestion pipeline credential', 403, 'FORBIDDEN');
           }
           if (!evidenceIssuers.has(body.issuer)) {
@@ -888,6 +1000,11 @@ export function createToolPlane(options: ServerOptions) {
 
       if (req.method === 'GET' && path === '/v1/capabilities') {
         return json(res, 200, await capabilities());
+      }
+
+      if (req.method === 'GET' && path === '/v1/evidence-store/health') {
+        if (!replicator) return json(res, 200, { configured: false, optedOut: Boolean(options.evidenceStoreOptOut), destinations: [] });
+        return json(res, 200, { configured: true, ...(await replicator.health()) });
       }
 
       if (req.method === 'GET' && path === '/v1/kill-switch') {
@@ -1101,7 +1218,32 @@ export function createToolPlane(options: ServerOptions) {
     });
   });
 
-  return { server, ledger, registry, orchestrator, options, audit, approvals, killSwitch, initialRunnerSignal };
+  if (replicator) {
+    if (options.evidenceReplication?.autoStart !== false) replicator.start();
+    server.on('close', () => void replicator.stop());
+  }
+
+  return { server, ledger, registry, orchestrator, options, audit, approvals, killSwitch, initialRunnerSignal, replicator };
+}
+
+/**
+ * `EVIDENCE_TOKEN` / `EVIDENCE_ISSUERS` (docs/INGESTION_RUNBOOK.md): the
+ * ingestion pipeline credential and the issuer names it may attest. Unset:
+ * machine evidence cannot be posted over HTTP at all. A token without issuers
+ * would accept nothing, so it is refused as a configuration error.
+ */
+export function evidencePipelineFromEnv(env: NodeJS.ProcessEnv): Pick<ServerOptions, 'evidenceToken' | 'evidenceIssuers'> {
+  const token = env.EVIDENCE_TOKEN;
+  const issuers = env.EVIDENCE_ISSUERS?.split(',').map((entry) => entry.trim()).filter(Boolean) ?? [];
+  if (!token) {
+    if (issuers.length > 0) throw new Error('EVIDENCE_ISSUERS is set without EVIDENCE_TOKEN');
+    return {};
+  }
+  if (issuers.length === 0) throw new Error('EVIDENCE_TOKEN is set without EVIDENCE_ISSUERS: no issuer could be attested');
+  for (const other of ['TOOL_PLANE_TOKEN', 'RUNNER_TOKEN']) {
+    if (env[other] && env[other] === token) throw new Error(`EVIDENCE_TOKEN must not equal ${other}`);
+  }
+  return { evidenceToken: token, evidenceIssuers: issuers };
 }
 
 const isMain = process.argv[1]?.endsWith('server.ts') || process.argv[1]?.endsWith('server.js');
@@ -1133,7 +1275,18 @@ if (isMain) {
   const coreOptions = coreUrl ? { baseUrl: coreUrl, ...(timeout !== undefined ? { timeoutMs: timeout } : {}) } : undefined;
   let plane: ReturnType<typeof createToolPlane>;
   try {
+    const evidenceOff = process.env.WASLA_EVIDENCE_STORE === 'off';
+    const evidenceConfigured = Object.keys(process.env).some((name) => name.startsWith('WASLA_EVIDENCE_') && name !== 'WASLA_EVIDENCE_STORE');
+    if (evidenceOff && evidenceConfigured) throw new Error('WASLA_EVIDENCE_STORE=off with WASLA_EVIDENCE_* set: choose one');
+    // Key separation: the WORM writer key is not any plane credential.
+    const wormSecret = process.env.WASLA_EVIDENCE_S3_SECRET_ACCESS_KEY;
+    for (const other of ['TOOL_PLANE_TOKEN', 'RUNNER_TOKEN']) {
+      if (wormSecret && process.env[other] && process.env[other] === wormSecret) throw new Error(`WASLA_EVIDENCE_S3_SECRET_ACCESS_KEY must not equal ${other}`);
+    }
+    const evidenceStore = !evidenceOff && (evidenceConfigured || production) ? evidenceStoreFromEnv(process.env) : undefined;
     plane = createToolPlane({
+    ...(evidenceStore ? { evidenceStore } : {}),
+    ...(evidenceOff ? { evidenceStoreOptOut: true } : {}),
     production,
     ...(coreOptions ? { coreIdentity: coreIdentityVerifier(coreOptions) } : {}),
     ...(coreOptions && toolPermissions ? { toolAccess: coreToolAccessChecker(coreOptions) } : {}),
@@ -1149,6 +1302,7 @@ if (isMain) {
     runnerToken: process.env.RUNNER_TOKEN,
     stateDir: process.env.STATE_DIR,
     operators: process.env.OPERATORS?.split(',').map((entry) => entry.trim()).filter(Boolean),
+    ...evidencePipelineFromEnv(process.env),
     });
   } catch (error) {
     process.stderr.write(`${JSON.stringify({ msg: 'tool-plane refused to start', error: (error as Error).message })}\n`);
