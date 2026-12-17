@@ -3,6 +3,27 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-16 — Start-up recovery reads the whole audit tail
+
+- Audit of `main` 31e24cac: recovery in `src/server.ts` read the entries after the state mark
+  with `audit.list({ after: from, limit: 1000 })`, and `AuditLog.list` caps `limit` at 1000
+  (`src/audit.ts`). Refused decisions do not write `state.json`, so 1000 of them between the
+  mark and a kill-switch engage whose state write failed hid the engage: the plane restarted
+  with the kill switch **released** (fail open). The outbox de-duplication had the same cap
+  (from entry 0), so an outbox replay on a log longer than 1000 entries could append twice.
+- Fix: recovery pages through every entry after the mark (`entriesAfter`).
+- Tests: `tests/audit-durability.test.ts` — "an engage more than 1000 entries after the state
+  mark is still re-applied on restart". Fails on `main` (restarted released), passes with the
+  fix. The outbox de-duplication uses the same helper; no separate test.
+- Review update 2026-12-16 (main f3ca8d6): recovery now reads the tail with `AuditLog.since(after)`
+  (one slice, uncapped; `seq` is `index + 1` by the chain check) instead of a 1000-entry paging loop,
+  and checks the tail is contiguous `after+1 … length` (no gap/overlap; a mismatch stops start-up).
+  No cursor loop remains, so no infinite loop is possible. Tests added: outbox de-dup beyond entry
+  1000; `since` boundaries 0/1/999/1000/1001/2000/2001 (and negative/fractional `after`); engage
+  beyond entry 2500 plus a torn tail on the same restart, then a second restart recovers nothing;
+  100 000-entry tail found in bounded time (local ~7.6 s for the whole test incl. writing the log;
+  the earlier paging loop ~12.7 s). With `main`'s `src/server.ts` the four recovery tests fail.
+
 ## 2026-12-16 — Evidence store wired into the plane (directive §9.5)
 
 - Change: `src/evidence-store/replicator.ts` and `server.ts` wiring: background
@@ -45,6 +66,7 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
 - Review 2026-12-16 (main beb703cc): the gate only looked at rows starting with `T-`, so a
   row with any other id (`X-9`, empty) was skipped instead of refused. Every table body row
   is now checked; test case added (fails with the earlier gate).
+
 ## 2026-12-16 — Malformed request target no longer kills the plane or the runner
 
 - Audit of `main` 31e24cac: `src/server.ts` built `new URL(req.url ?? '/', 'http://localhost')`

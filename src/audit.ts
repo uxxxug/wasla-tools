@@ -294,6 +294,16 @@ export class AuditLog {
       .map((entry) => JSON.parse(JSON.stringify(entry)) as AuditEntry);
   }
 
+  /**
+   * Every entry with `seq > after`, uncapped, in order (copies). For start-up
+   * recovery, which must see the whole tail. `seq` is `index + 1` (the chain
+   * check enforces it), so this is one slice, not a filtered scan per page.
+   */
+  since(after: number): AuditEntry[] {
+    const start = Number.isInteger(after) && after > 0 ? after : 0;
+    return this.entries.slice(start).map((entry) => JSON.parse(JSON.stringify(entry)) as AuditEntry);
+  }
+
   /** Re-verifies the in-memory chain (and, with a file, the bytes on disk). */
   verify(): { ok: boolean; problem: string | null; length: number; head: string } {
     let problem = chainProblem(this.entries);

@@ -367,6 +367,24 @@ export function createToolPlane(options: ServerOptions) {
     }
   }
 
+  /**
+   * Every entry with `seq > after` — the whole tail, not `AuditLog.list`'s
+   * first 1000. Recovery must see it all: an engage audited 1001 entries after
+   * the state mark must still be re-applied (stopping is the safe side).
+   * The result is checked to be contiguous (`after + 1` … `audit.length`):
+   * no gap, no overlap; a mismatch stops start-up instead of recovering from
+   * a partial view.
+   */
+  function entriesAfter(after: number): AuditEntry[] {
+    const tail = audit.since(after);
+    const first = Math.max(after, 0) + 1;
+    for (const [i, entry] of tail.entries()) {
+      if (entry.seq !== first + i) throw new Error(`audit recovery: entry ${first + i} expected, found seq ${entry.seq}`);
+    }
+    if (first + tail.length - 1 !== Math.max(audit.length, after)) throw new Error(`audit recovery: tail ends at ${first + tail.length - 1}, log length ${audit.length}`);
+    return tail;
+  }
+
   // ------------------------------------------------------------- recovery
   {
     const mark = snapshot?.audit;
@@ -380,14 +398,14 @@ export function createToolPlane(options: ServerOptions) {
     }
     // No mark: a snapshot from before marks existed (nothing to compare), or no snapshot at all (nothing was ever durable).
     const from = mark ? mark.seq : snapshot ? audit.length : 0;
-    const notApplied = audit.list({ after: from, limit: 1000 }).filter((entry) => entry.outcome === 'accepted' && STATE_CHANGING.has(entry.action));
+    const notApplied = entriesAfter(from).filter((entry) => entry.outcome === 'accepted' && STATE_CHANGING.has(entry.action));
     let recovered = false;
     if (audit.recovery.tornTail) {
       record({ action: 'audit.recovered', outcome: 'completed', actor: { kind: 'system' }, subject: 'audit-log', detail: { kind: 'torn-tail', ...audit.recovery.tornTail } });
       recovered = true;
     }
     // Outbox entries already in the log (appended, then a crash before state.json dropped them) are not appended twice.
-    const seenOutbox = new Set(audit.list({ after: 0, limit: 1000 }).map((entry) => (entry.detail as { outboxId?: unknown } | undefined)?.outboxId).filter(Boolean));
+    const seenOutbox = new Set(entriesAfter(0).map((entry) => (entry.detail as { outboxId?: unknown } | undefined)?.outboxId).filter(Boolean));
     for (let i = pendingAudit.length - 1; i >= 0; i -= 1) {
       if (seenOutbox.has((pendingAudit[i]!.detail as { outboxId?: unknown } | undefined)?.outboxId)) pendingAudit.splice(i, 1);
     }
