@@ -344,7 +344,8 @@ describe('restore the evidence ledger from the destination copies', () => {
 });
 
 describe('production posture and configuration', () => {
-  const base = { adminToken: ADMIN, production: true, coreIdentity: async () => null, toolAccess: async () => null, executor: { execute: async () => ({}) } as never };
+  // Production also needs durable state and an executor that reports its capabilities (tests/production-fail-closed.test.ts).
+  const base = { adminToken: ADMIN, production: true, coreIdentity: async () => null, toolAccess: async () => null, stateDir: mkdtempSync(join(tmpdir(), 'plane-')), executor: { execute: async () => ({}), capabilities: async () => ({}) } as never };
   it('production refuses to start without an evidence store unless explicitly opted out', () => {
     expect(() => createToolPlane(base)).toThrow(/requires the evidence store/);
     const p = createToolPlane({ ...base, evidenceStoreOptOut: true });
