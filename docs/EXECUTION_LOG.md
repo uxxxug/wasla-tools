@@ -17,6 +17,7 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
 - Tests: `tests/transition-actor.test.ts` (2): no session ⇒ 401, impersonation ⇒ 403, no
   `tools.approve` ⇒ 403, principal not in `OPERATORS` ⇒ 403, operator ⇒ 200 with history and
   audit naming the principal. Both fail on the previous handler.
+
 ## 2026-12-16 — Start-up recovery reads the whole audit tail
 
 - Audit of `main` 31e24cac: recovery in `src/server.ts` read the entries after the state mark
