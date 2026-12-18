@@ -1,0 +1,7 @@
+# Only package.json, package-lock.json, tsconfig*.json and src/ are needed.
+**
+!package.json
+!package-lock.json
+!tsconfig.json
+!tsconfig.build.json
+!src/**

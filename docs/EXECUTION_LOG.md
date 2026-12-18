@@ -64,6 +64,24 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
   - HYPOTHESIS: with egress on, the tool may reach the host egress proxy on vsock 2:1080 directly. UNVERIFIED.
 - **Next.** A separate PR: guest-side filter (or AF_VSOCK drop) for the tool user, and a KVM test running the hostile
   tool with egress on. No code change in this entry.
+## 2026-12-16 — Control-plane image definition (non-root, pinned, never pushed)
+
+- Gap on `main` f3ca8d6: no image definition. A deployment would have had to write its own,
+  with no guarantee of a non-root user, pinned bases or the production posture.
+- Added `Dockerfile`: a build stage `node:22-bookworm-slim@sha256:bb1bfa8e…` running `npm ci` and
+  `npm run build`, and a runtime stage `gcr.io/distroless/nodejs22-debian12:nonroot@sha256:13593b75…`
+  with uid 65532, only `dist/` and `package.json` (root-owned), `NODE_ENV=production` and exec-form CMD.
+  `.dockerignore` denies by default. The runners are deliberately not containerised.
+- Gate: `scripts/check-dockerfile.mjs` refuses an unpinned base, a root, named or missing USER,
+  ADD, secrets in ARG/ENV, curl/wget, `npm install`, privilege-adding RUN, RUN after the final USER,
+  shell-form CMD, a non-production or missing NODE_ENV, and a build context that is not
+  deny-by-default or re-includes `.env`/evidence/state. `tests/check-dockerfile.test.ts` (15) runs it
+  in the required job on the repository file and on 13 mutations plus build-context cases.
+- CI job `container image (build and run, never pushed)`: builds the image and checks uid
+  65532:65532, `NODE_ENV=production`, `/app` = `dist,package.json`, `EACCES` when writing its own code,
+  and refusal to start without the token and without Core. No registry login, no push. Making
+  it a required check is a ruleset change for the owner.
+- 2026-12-18: branch updated by merging main `6ad4b09e` (after #39). This entry stays on top because the PR lands after the entries below. No change to the image. The refusal step now asserts the evidence-store refusal that main checks first (`WASLA_EVIDENCE_STATE_DIR is not set`), then the Core refusal with `WASLA_EVIDENCE_STORE=off`.
 
 ## 2026-12-18 — seccomp v4: socket families filtered like Docker; the stated exception is withdrawn
 
