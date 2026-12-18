@@ -19,6 +19,7 @@ import {
   validateVMCommand,
 } from '../src/runner/vm/firecracker.js';
 import { JOB_MAGIC, outputDriveBytes, parseResult, writeJobDrive, writeOutputDrive } from '../src/runner/vm/guest-protocol.js';
+import { seccompProfile } from '../src/runner/seccomp.js';
 
 const digestOf = (bytes: Buffer | string): string => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 
@@ -68,6 +69,7 @@ describe('guest wire protocol', () => {
       v: 1, runId: 'r', instanceId: 'i', capability: 'c',
       artifact: { name: 'tool.py', b64: '', digest: 'sha256:x' },
       args: [], input: { a: 1 }, timeoutMs: 1000, maxOutputBytes: 10, tmpfsMb: 8, pids: 8, toolMemoryMb: 32, workspace: false,
+      toolSeccomp: { name: 'n', digest: 'sha256:x', b64: '' },
     });
     const bytes = readFileSync(path);
     expect(size % (1024 * 1024)).toBe(0);
@@ -112,6 +114,7 @@ describe('guest wire protocol', () => {
       v: 1, runId: 'run-py', instanceId: 'vm-py', capability: 'c',
       artifact: { name: 't', b64: '', digest: 'sha256:x' },
       args: [], input: { text: 'مرحبا' }, timeoutMs: 1000, maxOutputBytes: 100, tmpfsMb: 8, pids: 8, toolMemoryMb: 32, workspace: false,
+      toolSeccomp: { name: 'n', digest: 'sha256:x', b64: '' },
     });
     writeOutputDrive(out, 100);
     const script = [
@@ -127,6 +130,61 @@ describe('guest wire protocol', () => {
     expect(result).toMatchObject({ status: 'exited', runId: 'run-py', instanceId: 'vm-py', exitCode: 0 });
     expect(result.stdout?.toString('utf8')).toBe('مرحبا');
   }, 20_000); // spawns a real python3; the 5 s harness default is too tight on a loaded runner
+});
+
+// Risk T-15: the guest agent's own code installs the host's filter on the tool process.
+// This runs the real `ToolSeccomp` from guest/rootfs/agent.py on the CI host kernel (x86_64);
+// the same assertions run inside a real guest in runner-firecracker.kvm.test.ts.
+describe.skipIf(process.arch !== 'x64' || process.platform !== 'linux')('guest agent tool seccomp (real agent code, host kernel)', () => {
+  const profile = seccompProfile('x64')!;
+  const spec = { name: profile.name, digest: profile.digest, b64: profile.program.toString('base64') };
+  const agentPath = JSON.stringify(join(process.cwd(), 'guest/rootfs/agent.py'));
+  const probe = [
+    'import json, socket',
+    'def attempt(f, t):',
+    '    try:',
+    '        socket.socket(f, t).close(); return "ALLOWED"',
+    '    except OSError as e:',
+    '        import errno; return "blocked:" + errno.errorcode.get(e.errno, str(e.errno))',
+    'st = {k: v.strip() for k, _, v in (l.partition(":") for l in open("/proc/self/status").read().splitlines()) if k in ("Seccomp", "NoNewPrivs")}',
+    'print(json.dumps({"vsock": attempt(40, socket.SOCK_STREAM), "alg": attempt(38, socket.SOCK_SEQPACKET), "inet": attempt(socket.AF_INET, socket.SOCK_STREAM), "unix": attempt(socket.AF_UNIX, socket.SOCK_STREAM), "status": st}))',
+  ].join('\n');
+  const runAgent = (body: string): string => execFileSync('python3', ['-I', '-S', '-B', '-c', [
+    'import importlib.util, json, subprocess, sys',
+    `spec = importlib.util.spec_from_file_location("agent", ${agentPath})`,
+    'agent = importlib.util.module_from_spec(spec); spec.loader.exec_module(agent)',
+    body,
+  ].join('\n')], { encoding: 'utf8' });
+
+  it('installs the filter in the child before exec: AF_VSOCK and AF_ALG get EPERM, AF_INET/AF_UNIX work, and /proc shows it', () => {
+    const out = runAgent([
+      `ts = agent.ToolSeccomp(json.loads(${JSON.stringify(JSON.stringify(spec))}))`,
+      `child = subprocess.Popen([sys.executable, "-I", "-S", "-c", ${JSON.stringify(probe)}], stdout=subprocess.PIPE, preexec_fn=ts.install, close_fds=True)`,
+      'observed = agent.seccomp_status(child.pid)',
+      'stdout, _ = child.communicate()',
+      'print(json.dumps({"tool": json.loads(stdout), "observed": observed, "digest": ts.digest, "agent": agent.seccomp_status("self")}))',
+    ].join('\n'));
+    const r = JSON.parse(out) as { tool: Record<string, unknown>; observed: Record<string, number>; digest: string; agent: Record<string, number> };
+    expect(r.tool).toMatchObject({ vsock: 'blocked:EPERM', alg: 'blocked:EPERM', inet: 'ALLOWED', unix: 'ALLOWED', status: { Seccomp: '2', NoNewPrivs: '1' } });
+    expect(r.observed).toMatchObject({ Seccomp: 2, NoNewPrivs: 1 });
+    expect(r.observed.Seccomp_filters).toBeGreaterThanOrEqual(1);
+    expect(r.digest).toBe(profile.digest);
+    // The agent itself stays unfiltered (it needs AF_VSOCK for the relay); only the tool is filtered.
+    expect(r.agent.Seccomp).toBe(0);
+  }, 20_000);
+
+  it('refuses a job without a filter, with a program that does not match its digest, or that is not whole cBPF', () => {
+    const tryLoad = (value: unknown): string => runAgent([
+      'try:',
+      `    agent.ToolSeccomp(json.loads(${JSON.stringify(JSON.stringify(value))})); print("accepted")`,
+      'except ValueError as e:',
+      '    print("refused: " + str(e))',
+    ].join('\n')).trim();
+    expect(tryLoad(null)).toBe('refused: job has no toolSeccomp; the tool would run without a seccomp filter');
+    expect(tryLoad({ ...spec, digest: `sha256:${'0'.repeat(64)}` })).toBe('refused: toolSeccomp program does not match its digest');
+    expect(tryLoad({ ...spec, b64: Buffer.from('1234567').toString('base64') })).toBe('refused: toolSeccomp program is not a whole cBPF program');
+    expect(tryLoad({ ...spec, b64: '' })).toBe('refused: toolSeccomp program is not a whole cBPF program');
+  }, 20_000);
 });
 
 describe('vm command table', () => {

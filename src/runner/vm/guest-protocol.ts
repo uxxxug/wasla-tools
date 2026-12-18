@@ -35,6 +35,12 @@ export interface GuestJob {
   toolMemoryMb: number;
   workspace: boolean;
   egress?: { listenPort: number; vsockPort: number };
+  /**
+   * Seccomp program the agent installs on the tool user after the privilege
+   * drop and before exec (risk T-15): the same compiled cBPF the bwrap sandbox
+   * loads (`seccomp.ts`). The agent refuses a job without it.
+   */
+  toolSeccomp: { name: string; digest: string; b64: string };
 }
 
 export interface GuestFacts {
@@ -59,6 +65,16 @@ export interface GuestToolLimits {
   pidsLimitHits: number;
 }
 
+/** What the agent observed of the tool's own seccomp state (`/proc/<tool pid>/status`) right after exec. */
+export interface GuestToolSeccomp {
+  name: string;
+  digest: string;
+  /** `Seccomp:` field; 2 is SECCOMP_MODE_FILTER. */
+  mode: number | null;
+  filters: number | null;
+  noNewPrivs: number | null;
+}
+
 export type GuestStatus = 'exited' | 'timeout' | 'output-limit' | 'artifact-mismatch' | 'spawn-failed' | 'agent-error';
 
 export interface GuestResult {
@@ -78,6 +94,7 @@ export interface GuestResult {
   durationMs?: number;
   agentMs?: number;
   limits?: GuestToolLimits;
+  toolSeccomp?: GuestToolSeccomp;
   detail?: string;
   error?: string;
 }
@@ -172,6 +189,14 @@ export function parseResult(bytes: Buffer): GuestResult {
       };
     }
   }
+  const sc = raw.toolSeccomp as Record<string, unknown> | undefined;
+  let toolSeccomp: GuestToolSeccomp | undefined;
+  if (sc && typeof sc === 'object') {
+    const digest = str(sc.digest);
+    if (digest !== undefined) {
+      toolSeccomp = { name: str(sc.name) ?? '', digest, mode: int(sc.mode) ?? null, filters: int(sc.filters) ?? null, noNewPrivs: int(sc.noNewPrivs) ?? null };
+    }
+  }
   const b64 = str(raw.stdoutB64);
   return {
     v: 1,
@@ -190,6 +215,7 @@ export function parseResult(bytes: Buffer): GuestResult {
     durationMs: int(raw.durationMs),
     agentMs: int(raw.agentMs),
     ...(limits ? { limits } : {}),
+    ...(toolSeccomp ? { toolSeccomp } : {}),
     detail: str(raw.detail),
     error: str(raw.error),
   };

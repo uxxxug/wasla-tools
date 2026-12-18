@@ -19,11 +19,12 @@ import { afterAll, describe, expect, it } from 'vitest';
 import type { IsolationProfile } from '../src/contracts.js';
 import type { GuestImage } from '../src/runner/vm/contracts.js';
 import { probeCgroupParent } from '../src/runner/cgroup.js';
+import { seccompProfile } from '../src/runner/seccomp.js';
 import { VM_GUEST_RESERVE_MB, firecrackerBackend } from '../src/runner/vm/firecracker.js';
 
 const digestOf = (bytes: Buffer | string): string => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 
-type Mode = 'ok' | 'stale-run' | 'replay' | 'no-limits' | 'wider-limits' | 'oom' | 'crash' | 'no-result' | 'nic' | 'escape' | 'stuck-cgroup';
+type Mode = 'ok' | 'stale-run' | 'replay' | 'no-limits' | 'wider-limits' | 'oom' | 'crash' | 'no-result' | 'nic' | 'escape' | 'stuck-cgroup' | 'no-seccomp' | 'other-seccomp' | 'unfiltered';
 
 /** Argument of the process the `escape` stand-in leaves behind, so the test can look for it. */
 const ESCAPE_MARK = `${4000 + Math.floor(Math.random() * 5000)}.${process.pid}`;
@@ -64,6 +65,10 @@ const result = {
     oomEvents: mode === 'oom' ? 1 : 0, oomKills: mode === 'oom' ? 1 : 0, pidsMax: job.pids, pidsLimitHits: 0 },
 };
 if (mode === 'no-limits') delete result.limits;
+// T-15: the agent echoes the filter the host sent and what it observed on the tool process.
+result.toolSeccomp = { name: job.toolSeccomp.name, digest: mode === 'other-seccomp' ? 'sha256:' + '0'.repeat(64) : job.toolSeccomp.digest,
+  mode: mode === 'unfiltered' ? 0 : 2, filters: mode === 'unfiltered' ? 0 : 1, noNewPrivs: mode === 'unfiltered' ? 0 : 1 };
+if (mode === 'no-seccomp') delete result.toolSeccomp;
 const payload = Buffer.from(JSON.stringify(result));
 const head = Buffer.alloc(16); Buffer.from('WASLAR01').copy(head); head.writeBigUInt64BE(BigInt(payload.length), 8);
 let frame = Buffer.concat([head, payload]);
@@ -143,6 +148,26 @@ describe('host judgement of guest results (stand-in VMM, no KVM)', () => {
     const wider = await setup('wider-limits', stash).run();
     expect(wider.ok).toBe(false);
     expect(wider.detail).toMatch(/^guest tool limits differ from the request \(memory\.max \d+, want 167772160; pids\.max 64, want 64\)$/);
+  });
+
+  it('rejects a result that does not prove the tool ran under the requested seccomp filter (T-15)', async () => {
+    const none = await setup('no-seccomp', stash).run();
+    expect(none.ok).toBe(false);
+    expect(none.attestation).toBeUndefined();
+    expect(none.detail).toBe('guest reported no tool seccomp filter; the tool was not filtered');
+    const other = await setup('other-seccomp', stash).run();
+    expect(other.ok).toBe(false);
+    expect(other.detail).toMatch(/^guest tool seccomp filter sha256:0{64} is not the requested sha256:[0-9a-f]{64}$/);
+    const unfiltered = await setup('unfiltered', stash).run();
+    expect(unfiltered.ok).toBe(false);
+    expect(unfiltered.detail).toBe('tool process was not observed under a seccomp filter (Seccomp 0, NoNewPrivs 0, filters 0)');
+  });
+
+  it('sends the bwrap sandbox profile to the guest and records what the guest observed', async () => {
+    const r = await setup('ok', stash).run('run-seccomp-facts');
+    expect(r.ok).toBe(true);
+    const profile = seccompProfile('x64')!;
+    expect((r.facts as { vm: { toolSeccomp: unknown } }).vm.toolSeccomp).toEqual({ name: profile.name, digest: profile.digest, mode: 2, filters: 1, noNewPrivs: 1 });
   });
 
   it('reports a guest memcg OOM kill as the memory limit stopping the tool', async () => {

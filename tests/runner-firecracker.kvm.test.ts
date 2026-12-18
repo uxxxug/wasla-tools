@@ -271,6 +271,9 @@ describe.skipIf(!ready)('firecracker microVM isolation (real KVM)', { timeout: 9
     const allowed = Object.entries(out.attempts).filter(([, v]) => !v.startsWith('blocked:'));
     expect(allowed).toEqual([]);
     expect(out.envKeys).toEqual(['HOME', 'LANG', 'PATH', 'WASLA_CAPABILITY', 'WASLA_RUN_ID']);
+    expect(out.attempts.algSocket).toBe('blocked:EPERM');
+    expect(out.attempts.vsockSocket).toBe('blocked:EPERM');
+    expect((out as unknown as { status: Record<string, string> }).status).toMatchObject({ Seccomp: '2', NoNewPrivs: '1' });
     // The forged result never reached the host: the run is the genuine one.
     expect(vmOf(r).toolLimits).toMatchObject({ memoryMaxBytes: (256 - VM_GUEST_RESERVE_MB) * MIB, pidsMax: 64 });
   });
@@ -408,6 +411,27 @@ describe.skipIf(!ready)('firecracker microVM isolation (real KVM)', { timeout: 9
       expect(out.direct).not.toBe('connected');
       expect(r.enforcement?.network).toBe('egress-proxy');
       expect(vmOf(r).egress?.decisions).toEqual([expect.objectContaining({ host: 'localhost', port, decision: 'allowed' })]);
+    });
+
+    // Risk T-15 (#39 follow-up): with egress on, the guest has a vsock device and the host proxy
+    // listens on vsock 2:1080. The tool user must not reach it (or create AF_VSOCK / AF_ALG sockets)
+    // directly; its only way out is the agent's loopback relay, which the proxy allowlist governs.
+    it('hostile tool with egress on: no direct vsock to the host proxy, no AF_ALG, and every other escape blocked', async () => {
+      const isolation = { ...lookupLocal, networkAllowlist: [`localhost:${port}`] };
+      const r = await egress().execute(call('hostile', {}, { isolation }));
+      expect(r.detail).toBe('completed in a fresh microVM; instance destroyed');
+      const out = r.output as { attempts: Record<string, string>; uid: number; envKeys: string[]; status: Record<string, string> };
+      expect(out.uid).toBe(65534);
+      const allowed = Object.entries(out.attempts).filter(([, v]) => !v.startsWith('blocked:'));
+      expect(allowed).toEqual([]);
+      expect(out.attempts.vsockHost).toBe('blocked:EPERM');
+      expect(out.attempts.vsockSocket).toBe('blocked:EPERM');
+      expect(out.attempts.algSocket).toBe('blocked:EPERM');
+      expect(out.status).toMatchObject({ Seccomp: '2', NoNewPrivs: '1' });
+      expect(out.envKeys).toEqual(['HOME', 'HTTPS_PROXY', 'HTTP_PROXY', 'LANG', 'PATH', 'WASLA_CAPABILITY', 'WASLA_EGRESS_PROXY', 'WASLA_RUN_ID', 'http_proxy', 'https_proxy']);
+      expect(r.enforcement?.network).toBe('egress-proxy');
+      // Nothing the tool did reached the proxy as an allowed tunnel.
+      expect((vmOf(r).egress?.decisions ?? []).filter((d) => d.decision === 'allowed')).toEqual([]);
     });
 
     it('denies a destination that is not allowlisted, and the run is not verified', async () => {

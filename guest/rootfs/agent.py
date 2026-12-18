@@ -40,6 +40,12 @@ TOOL_GID = 65534
 STARTED = time.time()
 CGROUP_ROOT = "/sys/fs/cgroup"
 TOOL_CGROUP = CGROUP_ROOT + "/tool"
+# linux/prctl.h, linux/seccomp.h
+PR_SET_SECCOMP = 22
+PR_SET_NO_NEW_PRIVS = 38
+SECCOMP_MODE_FILTER = 2
+# BPF_MAXINSNS: the kernel refuses a longer classic-BPF program.
+SECCOMP_MAX_INSNS = 4096
 
 
 def read_job():
@@ -124,6 +130,61 @@ def guest_facts():
         "pid": os.getpid(),
         "uptimeS": read_text("/proc/uptime"),
     }
+
+
+class SockFprog(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+
+
+class ToolSeccomp:
+    """The tool user's seccomp filter (risk T-15).
+
+    The host sends the same compiled cBPF program the bwrap sandbox loads
+    (src/runner/seccomp.ts, `wasla-tools-default/vN`) in the job; the agent
+    checks its digest, prepares it before fork, and installs it in the child
+    after the privilege drop and before exec (no_new_privs first, so an
+    unprivileged process may install it and setuid binaries cannot shed it).
+    Without it the tool could open AF_VSOCK to the host proxy on vsock
+    2:1080 directly, or AF_ALG and every other kernel surface the profile
+    closes. Any failure is fatal for the run: never an unfiltered tool.
+    """
+
+    def __init__(self, spec):
+        if not isinstance(spec, dict):
+            raise ValueError("job has no toolSeccomp; the tool would run without a seccomp filter")
+        program = base64.b64decode(spec.get("b64", ""), validate=True)
+        if not program or len(program) % 8 != 0 or len(program) // 8 > SECCOMP_MAX_INSNS:
+            raise ValueError("toolSeccomp program is not a whole cBPF program")
+        digest = "sha256:" + hashlib.sha256(program).hexdigest()
+        if digest != spec.get("digest"):
+            raise ValueError("toolSeccomp program does not match its digest")
+        self.name = str(spec.get("name", ""))
+        self.digest = digest
+        # Allocated before fork; the child only calls prctl.
+        self._buffer = ctypes.create_string_buffer(program, len(program))
+        self._fprog = SockFprog(len(program) // 8, ctypes.cast(self._buffer, ctypes.c_void_p))
+        self._libc = ctypes.CDLL(None, use_errno=True)
+        self._libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+        self._libc.prctl.restype = ctypes.c_int
+
+    def install(self):
+        if self._libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+            e = ctypes.get_errno()
+            raise OSError(e, "prctl(PR_SET_NO_NEW_PRIVS): " + os.strerror(e))
+        if self._libc.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.addressof(self._fprog), 0, 0) != 0:
+            e = ctypes.get_errno()
+            raise OSError(e, "prctl(PR_SET_SECCOMP): " + os.strerror(e))
+
+
+def seccomp_status(pid):
+    """Seccomp mode and filter count of a process, read from /proc (also valid for an unreaped zombie)."""
+    out = {}
+    for line in (read_text(f"/proc/{pid}/status", 16384) or "").splitlines():
+        key, _, value = line.partition(":")
+        if key in ("Seccomp", "Seccomp_filters", "NoNewPrivs"):
+            value = value.strip()
+            out[key] = int(value) if value.isdigit() else value
+    return out
 
 
 class Relay:
@@ -294,6 +355,7 @@ def run(job):
     pids = int(job.get("pids", 64))
     if "toolMemoryMb" not in job:
         raise ValueError("job has no toolMemoryMb; the tool would run without a guest memory limit")
+    tool_seccomp = ToolSeccomp(job.get("toolSeccomp"))
     setup_tool_cgroup(job["toolMemoryMb"], pids)
 
     def demote():
@@ -315,14 +377,20 @@ def run(job):
         # be exercised; it is set just above, as a per-uid backstop.
         resource.setrlimit(resource.RLIMIT_NPROC, (pids + NPROC_BACKSTOP_MARGIN, pids + NPROC_BACKSTOP_MARGIN))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        # Last step before exec: from here on every syscall of the tool (and of
+        # everything it starts) goes through the filter.
+        tool_seccomp.install()
 
     max_out = int(job.get("maxOutputBytes", 1_000_000))
     timeout_s = max(0.05, int(job.get("timeoutMs", 30_000)) / 1000.0)
     started = time.time()
     try:
         child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=home, preexec_fn=demote, close_fds=True)
-    except OSError as error:
-        return {**base, "status": "spawn-failed", "detail": str(error)}
+    except (OSError, subprocess.SubprocessError) as error:
+        # A failed demote()/filter install surfaces as SubprocessError: the tool never ran.
+        return {**base, "status": "spawn-failed", "detail": f"{type(error).__name__}: {error}"}
+    # Popen returns after the child's exec succeeded, so this is the tool's own status.
+    observed_seccomp = seccomp_status(child.pid)
 
     out = bytearray()
     err = bytearray()
@@ -381,6 +449,7 @@ def run(job):
         "durationMs": int((time.time() - started) * 1000),
         "egress": bool(relay),
         "limits": limits,
+        "toolSeccomp": {"name": tool_seccomp.name, "digest": tool_seccomp.digest, "mode": observed_seccomp.get("Seccomp"), "filters": observed_seccomp.get("Seccomp_filters"), "noNewPrivs": observed_seccomp.get("NoNewPrivs")},
     }
 
 
