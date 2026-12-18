@@ -15,6 +15,8 @@ import {
   CLONE_NS_FLAGS,
   DENIED_X86_64,
   LAST_REVIEWED_X86_64,
+  PERSONALITY_ALLOWED,
+  UNASSIGNED_X86_64,
   ENOSYS,
   EPERM,
   evaluate,
@@ -65,15 +67,45 @@ describe('seccomp profile (compiled cBPF, evaluated)', () => {
     expect(run(LAST_REVIEWED_X86_64)).toBe(SECCOMP_RET_ERRNO | EPERM); // open_tree_attr is denied, not ENOSYS
   });
 
-  it('denies every x86_64 syscall Docker\'s default profile denies (ptrace/mount/NUMA-migration class)', () => {
-    // Docker (moby) default profile denials that exist on x86_64, plus the
-    // cross-process and mount-API syscalls added after it was written.
-    const docker = ['acct', 'add_key', 'bpf', 'clock_adjtime', 'clock_settime', 'create_module', 'delete_module', 'finit_module', 'get_kernel_syms', 'init_module', 'ioperm', 'iopl', 'kcmp', 'kexec_file_load', 'kexec_load', 'keyctl', 'lookup_dcookie', 'mount', 'move_pages', 'name_to_handle_at', 'nfsservctl', 'open_by_handle_at', 'perf_event_open', 'pivot_root', 'process_vm_readv', 'process_vm_writev', 'ptrace', 'query_module', 'quotactl', 'reboot', 'request_key', 'setns', 'settimeofday', 'swapoff', 'swapon', 'sysfs', '_sysctl', 'umount2', 'unshare', 'uselib', 'userfaultfd', 'ustat'];
-    const later = ['migrate_pages', 'pidfd_getfd', 'process_madvise', 'quotactl_fd', 'open_tree', 'move_mount', 'fsopen', 'fsconfig', 'fsmount', 'fspick', 'mount_setattr', 'open_tree_attr', 'io_uring_setup', 'io_uring_enter', 'io_uring_register'];
-    for (const name of [...docker, ...later]) {
+  it('denies what Docker\'s default profile does not allow without capabilities, except socket families', () => {
+    // moby/profiles seccomp/default.json @ 9ee3204f0d0cfa19ca2c6a7b0fcf5a2b353954ae, x86_64 names from
+    // linux arch/x86/entry/syscalls/syscall_64.tbl up to 467 that the profile does not allow
+    // unconditionally (cap- or argument-gated rules do not count: the sandbox runs with --cap-drop ALL).
+    const dockerNotAllowed = ['_sysctl', 'acct', 'add_key', 'afs_syscall', 'bpf', 'chroot', 'clock_settime', 'clone', 'clone3', 'create_module', 'delete_module', 'fanotify_init', 'finit_module', 'fsconfig', 'fsmount', 'fsopen', 'fspick', 'get_kernel_syms', 'get_mempolicy', 'getpmsg', 'init_module', 'io_uring_enter', 'io_uring_register', 'io_uring_setup', 'ioperm', 'iopl', 'kcmp', 'kexec_file_load', 'kexec_load', 'keyctl', 'lookup_dcookie', 'lsm_get_self_attr', 'lsm_list_modules', 'lsm_set_self_attr', 'mbind', 'migrate_pages', 'mount', 'mount_setattr', 'move_mount', 'move_pages', 'nfsservctl', 'open_by_handle_at', 'open_tree', 'open_tree_attr', 'perf_event_open', 'personality', 'pidfd_getfd', 'pivot_root', 'process_madvise', 'putpmsg', 'query_module', 'quotactl', 'quotactl_fd', 'reboot', 'request_key', 'security', 'set_mempolicy', 'set_mempolicy_home_node', 'setdomainname', 'sethostname', 'setns', 'settimeofday', 'socket', 'socketpair', 'swapoff', 'swapon', 'sysfs', 'syslog', 'tuxcall', 'umount2', 'unshare', 'uprobe', 'uselib', 'userfaultfd', 'ustat', 'vhangup', 'vserver'];
+    // Checked by their own rules below, not by the table.
+    const byArgument = new Set(['clone', 'clone3', 'personality']);
+    // The one stated exception (seccomp.ts header): every address family is allowed; the empty network namespace is the layer.
+    const exception = new Set(['socket', 'socketpair']);
+    for (const name of dockerNotAllowed) {
+      if (byArgument.has(name) || exception.has(name)) continue;
       expect(DENIED_X86_64[name], name).toBeDefined();
       expect(run(DENIED_X86_64[name]!), name).toBe(SECCOMP_RET_ERRNO | EPERM);
     }
+    expect(run(41 /* socket */, [40 /* AF_VSOCK */])).toBe(SECCOMP_RET_ALLOW);
+    expect(run(53 /* socketpair */, [1 /* AF_UNIX */])).toBe(SECCOMP_RET_ALLOW);
+    // Stricter than Docker on purpose (Docker allows these from kernel 4.8 or unconditionally).
+    for (const name of ['ptrace', 'process_vm_readv', 'process_vm_writev', 'name_to_handle_at', 'adjtimex', 'clock_adjtime']) {
+      expect(run(DENIED_X86_64[name]!), name).toBe(SECCOMP_RET_ERRNO | EPERM);
+    }
+  });
+
+  it('allows personality only for the values Docker allows', () => {
+    expect([...PERSONALITY_ALLOWED]).toEqual([0x0, 0x8, 0x20000, 0x20008, 0xffffffff]);
+    for (const v of PERSONALITY_ALLOWED) expect(run(135, [v]), String(v)).toBe(SECCOMP_RET_ALLOW);
+    for (const v of [0x0040000 /* ADDR_NO_RANDOMIZE */, 0x0400000 /* READ_IMPLIES_EXEC */, 0x0200000 /* MMAP_PAGE_ZERO */, 0x1]) {
+      expect(run(135, [v]), String(v)).toBe(SECCOMP_RET_ERRNO | EPERM);
+    }
+    // The accumulator is not left holding the argument: a later syscall still takes its own path.
+    expect(run(56 /* clone */, [0x10000000 /* NEWUSER */])).toBe(SECCOMP_RET_ERRNO | EPERM);
+  });
+
+  it('answers the unassigned 337..423 block with ENOSYS, and keeps its neighbours', () => {
+    expect(UNASSIGNED_X86_64).toEqual({ first: 337, last: 423 });
+    for (const nr of [337, 380, 423]) expect(run(nr), String(nr)).toBe(SECCOMP_RET_ERRNO | ENOSYS);
+    expect(run(334 /* rseq */)).toBe(SECCOMP_RET_ALLOW);
+    expect(run(335 /* uretprobe */)).toBe(SECCOMP_RET_ALLOW);
+    expect(run(336 /* uprobe */)).toBe(SECCOMP_RET_ERRNO | EPERM);
+    expect(run(424 /* pidfd_send_signal */)).toBe(SECCOMP_RET_ALLOW);
   });
 
   it('answers clone3 with ENOSYS so libc falls back to the checked clone', () => {

@@ -3,6 +3,38 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-18 — seccomp v3: the Docker comparison is measured, and its one exception is stated
+
+- **Review (round 11, #39).** The claim "every denial of Docker's default profile that exists on x86_64 is
+  here" was false. The entry below even listed `personality` and the NUMA calls as not done, which
+  contradicts that line. The claim is withdrawn.
+- **Measured.** I compared moby/profiles `seccomp/default.json` @ `9ee3204f`, an allow-list, with linux
+  `syscall_64.tbl`, taking the x86_64 names up to 467. Rules gated on capabilities or arguments don't count,
+  because the sandbox runs `--cap-drop ALL`. 77 names are not allowed by Docker, and 19 of them were allowed
+  here:
+  - `get_mempolicy`, `mbind`, `set_mempolicy`, `set_mempolicy_home_node` (`CAP_SYS_NICE` in Docker);
+  - `lsm_get_self_attr`, `lsm_set_self_attr`, `lsm_list_modules` (`CAP_SYS_ADMIN`);
+  - `getpmsg`, `putpmsg`, `afs_syscall`, `tuxcall`, `security`, `vserver` (not implemented by Linux);
+  - `uprobe` (336). It was added in a hole inside the reviewed range, so the closed tail above 467 didn't catch it;
+  - `personality` (argument-filtered in Docker);
+  - `clone` and `clone3`, already handled by their own rules;
+  - `socket` and `socketpair` (address families filtered in Docker).
+- **Fix (`wasla-tools-default/v3`; the digest in the evidence changes).**
+  - The 14 names go into the table with EPERM.
+  - `personality` is allowed only for Docker's five values (`PERSONALITY_ALLOWED`), and gets EPERM otherwise.
+  - The unassigned block 337..423 gets ENOSYS.
+  - **Stated exception, not replicated:** `socket` and `socketpair` are allowed for every family. The
+    empty network namespace is the layer for that. This is written in the code header, in `docs/TOOL_PLANE.md`, and in a test that
+    asserts AF_VSOCK is allowed, so the exception is visible rather than silent.
+- **Tests** (`tests/runner-hardening.test.ts`, 8 → 10 cBPF tests):
+  - the measured Docker list, embedded with its commit;
+  - the five `personality` values against four refused values;
+  - the 337..423 block and its neighbours.
+
+  The 10 pass locally (`vitest -t "seccomp profile"`, node 20). The real sandbox runs node inside bwrap and is
+  measured by this PR's CI. **Impact on interpreters** (does anything call the NUMA or `personality`
+  values used by node or python?) is measured there, and is UNVERIFIED until it passes.
+
 ## 2026-12-16 — seccomp: closed tail for unreviewed syscalls, deny-list gaps filled
 
 - Assessment of `main` f3ca8d6 (`src/runner/seccomp.ts`): the profile is a deny-list ending in
