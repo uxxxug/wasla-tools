@@ -859,19 +859,34 @@ export function createToolPlane(options: ServerOptions) {
 
       const transition = /^\/v1\/tools\/([^/]+)\/transition$/.exec(path);
       if (req.method === 'POST' && transition) {
-        const body = (await readBody(req, maxBody)) as { to: string; evidenceId: string; actor: string };
+        const body = (await readBody(req, maxBody)) as { to: string; evidenceId: string; actor?: unknown };
         const toolId = decodeURIComponent(transition[1]!);
+        const correlationId = correlationOf(req, res);
         assertWritable();
+        // With Core configured the actor is the authenticated principal, never a
+        // body string: a control-token holder could otherwise name any operator
+        // listed in OPERATORS. A body `actor` is accepted only if it says the same.
+        let by: RunInitiator | undefined;
+        let actor = body.actor as string;
+        if (options.coreIdentity) {
+          by = await authorize(req, 'tools.approve', { action: 'tool.transition', subject: toolId, correlationId });
+          if (body.actor !== undefined && body.actor !== by!.principalId) {
+            const message = `actor "${String(body.actor)}" is not the authenticated principal ${by!.principalId}`;
+            record({ action: 'tool.transition', outcome: 'refused', actor: actorOf(role, by), subject: toolId, correlationId, detail: { code: 'ACTOR_MISMATCH', to: body.to, evidenceId: body.evidenceId, claimed: String(body.actor), message } });
+            throw new HttpError(message, 403, 'ACTOR_MISMATCH');
+          }
+          actor = by!.principalId;
+        }
         let from: string;
         try {
-          from = registry.checkTransition({ id: toolId, to: body.to as never, evidenceId: body.evidenceId, actor: body.actor }).record.state;
+          from = registry.checkTransition({ id: toolId, to: body.to as never, evidenceId: body.evidenceId, actor }).record.state;
         } catch (error) {
-          record({ action: 'tool.transition', outcome: 'refused', actor: actorOf(role), subject: toolId, detail: { to: body.to, evidenceId: body.evidenceId, operator: body.actor, message: (error as Error).message } });
+          record({ action: 'tool.transition', outcome: 'refused', actor: actorOf(role, by), subject: toolId, correlationId, detail: { to: body.to, evidenceId: body.evidenceId, operator: actor, message: (error as Error).message } });
           throw error;
         }
         const moved = commit(
-          { action: 'tool.transition', outcome: 'accepted', actor: actorOf(role), subject: toolId, detail: { from, to: body.to, evidenceId: body.evidenceId, operator: body.actor } },
-          () => registry.transition({ id: toolId, to: body.to as never, evidenceId: body.evidenceId, actor: body.actor }),
+          { action: 'tool.transition', outcome: 'accepted', actor: actorOf(role, by), subject: toolId, correlationId, detail: { from, to: body.to, evidenceId: body.evidenceId, operator: actor } },
+          () => registry.transition({ id: toolId, to: body.to as never, evidenceId: body.evidenceId, actor }),
         );
         return json(res, 200, { id: moved.manifest.id, state: moved.state });
       }

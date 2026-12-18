@@ -3,6 +3,21 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-16 — Transition actor is the authenticated Core principal
+
+- Audit of `main` f3ca8d6: `POST /v1/tools/:id/transition` took `actor` from the JSON body and
+  checked it against `OPERATORS`. Anyone with the control token could write
+  `"actor":"<an operator>"` and disable or remove a tool as that operator; the audit row then
+  named the impersonated operator. Reproduced: the new test's forged request returned 200 and
+  the tool was `removed`.
+- Fix (`src/server.ts`): with Core configured (mandatory in production) the route needs the
+  caller's Core session with `tools.approve`; the actor is its `principal_id`; a body `actor`
+  that differs is refused `403 ACTOR_MISMATCH` and audited. Without Core (development) the body
+  actor is still required as before. `OPERATORS` therefore lists principal ids.
+- Tests: `tests/transition-actor.test.ts` (2): no session ⇒ 401, impersonation ⇒ 403, no
+  `tools.approve` ⇒ 403, principal not in `OPERATORS` ⇒ 403, operator ⇒ 200 with history and
+  audit naming the principal. Both fail on the previous handler.
+
 ## 2026-12-16 — Start-up recovery reads the whole audit tail
 
 - Audit of `main` 31e24cac: recovery in `src/server.ts` read the entries after the state mark
