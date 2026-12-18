@@ -16,6 +16,7 @@ see [`EXECUTION_LOG.md`](EXECUTION_LOG.md) for dates, PRs and CI runs.
 | VM contract, lifecycle, attestation gate | PR #19, `tests/runner-vm.test.ts` | VERIFIED (tests) |
 | Real Firecracker microVM backend on KVM, pinned reproducible guest, VM runner process, KVM CI job | PR #20, `tests/runner-firecracker.kvm.test.ts`, ADR 0026 | VERIFIED in CI on a GitHub-hosted KVM runner |
 | Control plane around isolated execution: approvals end to end, central kill switch (both runners, VM `killAll`), `GET /v1/capabilities`, `POST /v1/runs/:id/cancel`, `tools.execute`/`tools.approve` decided by Core, hash-chained append-only audit log | control-plane PR (2026-12-13), wasla-core PR #130, `tests/control-plane.test.ts`, `tests/control.test.ts`, `tests/audit.test.ts`, `tests/runner-control.test.ts`, `tests/tool-access.test.ts` | VERIFIED (tests, CI); live Core NOT VERIFIED |
+| Evidence storage to two independent destinations: WASLA host directory + S3 Object Lock (WORM); per-destination receipts and health; idempotent digest-keyed retries; spool + journal; tamper/delete detection; retention configuration without a default | evidence-store PR, `tests/evidence-store.test.ts`, `tests/evidence-store-s3.test.ts` (real S3-compatible Object Lock server), [`EVIDENCE_STORAGE.md`](EVIDENCE_STORAGE.md) | VERIFIED (tests, local gateway); wired into `server.ts` via `replicator.ts` (`tests/evidence-replication.test.ts`); no provider bucket |
 
 ## Next
 
@@ -24,4 +25,5 @@ see [`EXECUTION_LOG.md`](EXECUTION_LOG.md) for dates, PRs and CI runs.
 | Per-consumer scoped client credentials, OpenAPI for control plane and runners, consumer contract for Core/products | consumers call the control plane only, never a runner | NOT VERIFIED |
 | Production KVM host for the VM runner; Firecracker jailer | external infrastructure, owner decision (`INFRA_REQUIREMENTS.md` §4) | BLOCKED (resource) |
 | Core audit ingestion of tool-plane audit entries (anchor the chain head outside this host) | no Core endpoint exists | BLOCKED (cross-repo) |
+| WORM bucket on the production provider, writer credential, retention values; a read-only auditor credential with ListBucket | owner actions (`EVIDENCE_STORAGE.md` §5, §7, §8); wiring is done and tested against a local gateway only | BLOCKED (owner) |
 | Multi-party approvals (quorum), approval UI | owner decision on policy | NOT VERIFIED |

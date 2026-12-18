@@ -113,6 +113,8 @@ jobs:
         run: |
           echo $$ | sudo tee /sys/fs/cgroup/wasla/runner/cgroup.procs
           npm run smoke:prod
+      - name: Built entry points refuse a missing or contradictory WASLA_TOOLS_ENV
+        run: npm run smoke:posture
       - name: Documentation gate
         run: npm run check:docs
 
@@ -278,3 +280,30 @@ jobs:
         run: |
           echo $$ | sudo tee /sys/fs/cgroup/wasla/runner/cgroup.procs
           npm run smoke:prod
+
+  # The WORM destination of the evidence store against a REAL S3-compatible
+  # server with Object Lock (Versity Gateway, Apache-2.0, pinned by image
+  # digest in the script). Throw-away server on loopback, random credentials
+  # per run, no external service. WASLA_REQUIRE_S3=1 turns a missing server
+  # into a failing test instead of a skipped file.
+  evidence-store-s3:
+    name: evidence store (S3 Object Lock, local gateway)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Install from the lockfile
+        run: npm ci
+      - name: Object Lock tests against the local gateway
+        env:
+          WASLA_REQUIRE_S3: "1"
+        run: |
+          eval "$(scripts/s3-objectlock-local.sh start)"
+          trap 'scripts/s3-objectlock-local.sh stop' EXIT
+          npx vitest run tests/evidence-store-s3.test.ts tests/evidence-store.test.ts

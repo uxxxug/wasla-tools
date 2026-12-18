@@ -5,7 +5,7 @@
 
 ## ٠. قبل البدء
 
-- اضبط `TOOL_PLANE_TOKEN` (رمز التحكّم) و`EVIDENCE_TOKEN` (رمز خطّ الاستيعاب) عند تشغيل الخدمة.
+- اضبط `TOOL_PLANE_TOKEN` (رمز التحكّم) و`EVIDENCE_TOKEN` (رمز خطّ الاستيعاب، مختلف عن رمز التحكّم ورمز الـrunner) و`EVIDENCE_ISSUERS` (أسماء المُصدِرين مفصولة بفواصل) عند تشغيل الخدمة. أحدهما دون الآخر يمنع البدء. أدلّة الآلة (`source-identified`/`scan`/`install`/`healthcheck`/`execution`) تُقبل برمز خطّ الاستيعاب فقط، لا برمز التحكّم.
   كل طلب يحمل `authorization: Bearer <token>`؛ لا مسار بلا رمز.
 - عيّن مصدر الحقيقة: المستودع الأصلي، الوسم أو الـcommit، وبصمة الأثر (`sha256:` أو `sha512-`).
 - لا تُستوعب أداة بوسم متغيّر (`latest`, `main`). المحوّل يرفضها.
@@ -37,9 +37,14 @@ curl -sS -X POST "$TOOL_PLANE/v1/evidence" \
 
 ```bash
 curl -sS -X POST "$TOOL_PLANE/v1/tools/acme%2Ftool/transition" \
-  -H "authorization: Bearer $TOOL_PLANE_TOKEN" -H 'content-type: application/json' \
-  -d '{"to":"accepted","evidenceId":"ev-…","actor":"reviewer:name"}'
+  -H "authorization: Bearer $TOOL_PLANE_TOKEN" -H "x-wasla-core-session: $CORE_SESSION" \
+  -H 'content-type: application/json' \
+  -d '{"to":"accepted","evidenceId":"ev-…"}'
 ```
+
+مع Core (إلزامي في الإنتاج) الفاعل هو صاحب جلسة Core المُتحقَّق منها ويحتاج `tools.approve`؛ لا يُقرأ من الجسم.
+`actor` في الجسم اختياري، وإن وُجد يجب أن يساوي `principal_id` وإلا `403 ACTOR_MISMATCH`.
+بلا Core (تطوير فقط) يبقى `actor` في الجسم إلزامياً.
 
 `scan.verdict = block` أو ترخيص غير متوافق ⇒ `rejected`، ويبقى السجلّ للتدقيق.
 
@@ -56,14 +61,15 @@ curl -sS -X POST "$TOOL_PLANE/v1/evidence" \
 اختلاف البصمة عن البيان ⇒ الرفض. لا تُعدّل البيان ليطابق؛ أعِد الفحص.
 
 `issuer` يجب أن يكون من `EVIDENCE_ISSUERS` المعلنة عند تشغيل الخدمة؛ اسم مخترع يُرفض بـ`UNTRUSTED_EVIDENCE_ISSUER`.
-و`operator` (الإيقاف/الحذف) يحتاج رمز التحكّم وفاعلاً في `OPERATORS`.
+و`operator` (الإيقاف/الحذف) يحتاج رمز التحكّم وفاعلاً في `OPERATORS` (مع Core: قائمة `principal_id`).
 
 ## ٤. الإتاحة (available)
 
 بعد `probe` ناجح فعلاً:
 
 ```bash
-curl -sS -X POST "$TOOL_PLANE/v1/evidence" -H 'content-type: application/json' \
+curl -sS -X POST "$TOOL_PLANE/v1/evidence" \
+  -H "authorization: Bearer $EVIDENCE_TOKEN" -H 'content-type: application/json' \
   -d '{"kind":"healthcheck","phase":"verified","subject":"acme/tool","artifactDigest":"sha256:…","issuer":"runner:r-1","payload":{"probe":"--version","stdout":"1.2.3"}}'
 ```
 

@@ -139,6 +139,36 @@ describe('egress allowlist parsing and address rules', () => {
     }
     for (const ip of ['1.1.1.1', '8.8.8.8', '2606:4700:4700::1111']) expect(isNonPublicAddress(ip), ip).toBe(false);
   });
+
+  it('classifies every IPv6 spelling of a non-public address as non-public', () => {
+    // Before: only the dotted `::ffff:a.b.c.d` form was unwrapped, and only the
+    // first group was inspected, so these were treated as public destinations.
+    for (const ip of [
+      '::ffff:7f00:1', // ::ffff:127.0.0.1 written in hex
+      '::ffff:a9fe:a9fe', // metadata 169.254.169.254
+      '0:0:0:0:0:ffff:10.0.0.1',
+      '::127.0.0.1', // IPv4-compatible
+      '::7f00:1',
+      '::ffff:0:127.0.0.1', // IPv4-translated
+      '0:0:0:0:0:0:0:1', // loopback, long form
+      '0::0',
+      'fec0::1', // site-local
+      '2002:7f00:1::1', // 6to4 embedding 127.0.0.1
+      '2001:0:4136:e378::1', // Teredo
+      '2001:10::1', // ORCHID
+      '64:ff9b:1::1', // local-use NAT64
+      '100::1', // discard
+      '3fff::1', // documentation (RFC 9637)
+      'fe80::1%eth0', // zone id
+      '1:2:3', // malformed
+      '1::2::3',
+    ]) {
+      expect(isNonPublicAddress(ip), ip).toBe(true);
+    }
+    for (const ip of ['2606:4700:4700::1111', '2a00:1450:4001:82a::200e', '::ffff:8.8.8.8', '::ffff:808:808', '2001:4860:4860::8888']) {
+      expect(isNonPublicAddress(ip), ip).toBe(false);
+    }
+  });
 });
 
 describe('cgroup probe fails closed', () => {

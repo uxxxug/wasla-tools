@@ -51,7 +51,9 @@ export type AuditAction =
   | 'kill-switch.refused'
   | 'runner.signal-failed'
   /** Start-up or runtime recovery: a torn tail set aside, or audited changes the durable state does not contain. */
-  | 'audit.recovered';
+  | 'audit.recovered'
+  /** Evidence store (replicator): a destination copy missing/tampered/hidden, a conflict, or an audit anchor mismatch. */
+  | 'evidence-store.finding';
 
 export type AuditOutcome = 'accepted' | 'refused' | 'completed' | 'failed';
 
@@ -290,6 +292,16 @@ export class AuditLog {
       .filter((entry) => (options.action ? entry.action === options.action : true))
       .slice(0, limit)
       .map((entry) => JSON.parse(JSON.stringify(entry)) as AuditEntry);
+  }
+
+  /**
+   * Every entry with `seq > after`, uncapped, in order (copies). For start-up
+   * recovery, which must see the whole tail. `seq` is `index + 1` (the chain
+   * check enforces it), so this is one slice, not a filtered scan per page.
+   */
+  since(after: number): AuditEntry[] {
+    const start = Number.isInteger(after) && after > 0 ? after : 0;
+    return this.entries.slice(start).map((entry) => JSON.parse(JSON.stringify(entry)) as AuditEntry);
   }
 
   /** Re-verifies the in-memory chain (and, with a file, the bytes on disk). */

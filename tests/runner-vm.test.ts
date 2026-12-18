@@ -416,6 +416,7 @@ describe('critical tools remain refused without a proven VM', () => {
 
 describe('vm runner startup posture', () => {
   const env = (overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({
+    WASLA_TOOLS_ENV: 'development',
     RUNNER_TOKEN: 'x'.repeat(20),
     RUNNER_GUEST_IMAGE_REF: IMAGE.imageRef,
     RUNNER_GUEST_KERNEL_DIGEST: IMAGE.kernelDigest,
