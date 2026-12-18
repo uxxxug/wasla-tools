@@ -18,7 +18,7 @@
  * | disk I/O | cgroup v2 `io.max` (rbps/wbps/riops/wiops) on the disks behind the run's read paths when `io` is delegated; degraded (attested `io: false`) otherwise |
  * | `pids` | new PID namespace + `RLIMIT_NPROC` inside the new user namespace + cgroup `pids.max` |
  * | `cpus` | CPU affinity (`taskset`) to that many cores + cgroup `cpu.max` quota |
- * | syscalls | custom seccomp deny-list (`seccomp.ts`) loaded by `bwrap --seccomp`; no profile for the host arch is a refusal |
+ * | syscalls | custom seccomp deny-list with a closed tail (`seccomp.ts`) loaded by `bwrap --seccomp`; no profile for the host arch is a refusal |
  * | `secrets` | only the named secrets are injected; a named secret that is not provisioned is a refusal |
  *
  * The tier a profile carries decides what is mandatory (`tiers.ts`): a run

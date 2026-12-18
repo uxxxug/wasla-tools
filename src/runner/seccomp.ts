@@ -21,7 +21,33 @@
  *     build a new user namespace and regain capabilities inside it;
  *  4. returns ENOSYS for `clone3` (its flags live behind a pointer a cBPF
  *     filter cannot read; libc falls back to `clone`, which step 3 checks);
- *  5. allows everything else.
+ *  5. returns ENOSYS for every syscall number above `LAST_REVIEWED_X86_64`,
+ *     and for the unassigned block 337..423 inside the reviewed range, so a
+ *     syscall added by a newer kernel is not allowed before it has been
+ *     reviewed here (libc treats ENOSYS as "not available" and falls back);
+ *  6. returns EPERM for `personality` unless its argument is one of the five
+ *     values Docker's default profile allows (`PERSONALITY_ALLOWED`);
+ *  7. returns EPERM for `socket` and `socketpair` unless the address family is
+ *     one Docker's default profile allows (`SOCKET_FAMILIES_ALLOWED`,
+ *     `SOCKETPAIR_FAMILIES_ALLOWED`); this refuses AF_ALG (38, kernel crypto
+ *     API) and AF_VSOCK (40), among others;
+ *  8. allows everything else.
+ *
+ * Why a deny-list with a closed tail and not a full allow-list: the runner
+ * executes arbitrary interpreters (node, python, shells) whose syscall needs
+ * vary by libc and runtime version; an allow-list would break them in ways
+ * that only show up at run time.
+ *
+ * Relation to Docker's default profile (moby/profiles `seccomp/default.json`,
+ * an allow-list): every x86_64 syscall it does not allow to a process without
+ * capabilities (the sandbox runs with `--cap-drop ALL`) is denied here,
+ * including Docker's argument filters on `personality`, `socket` and
+ * `socketpair`. There is no exception: AF_ALG is not a network family, and
+ * AF_VSOCK was not confined by network namespaces before Linux 7.0, so the
+ * network namespace is not a substitute for the family filter. The
+ * comparison is a test (`runner-hardening.test.ts`). Namespaces, dropped
+ * capabilities, no_new_privs, cgroups and the network namespace are the other
+ * layers.
  *
  * Unsupported architectures get no profile, and the runner refuses to start
  * a sandbox without one (fail closed).
@@ -123,8 +149,56 @@ export const DENIED_X86_64: Record<string, number> = {
   fsconfig: 431,
   fsmount: 432,
   fspick: 433,
+  migrate_pages: 256,
+  pidfd_getfd: 438,
+  process_madvise: 440,
   mount_setattr: 442,
+  quotactl_fd: 443,
+  open_tree_attr: 467,
+  // Not implemented by Linux on x86_64; Docker does not allow them either.
+  getpmsg: 181,
+  putpmsg: 182,
+  afs_syscall: 183,
+  tuxcall: 184,
+  security: 185,
+  vserver: 236,
+  // NUMA policy: Docker allows these only with CAP_SYS_NICE, which the sandbox drops.
+  mbind: 237,
+  set_mempolicy: 238,
+  get_mempolicy: 239,
+  set_mempolicy_home_node: 450,
+  // LSM self-attributes: Docker allows these only with CAP_SYS_ADMIN.
+  lsm_get_self_attr: 459,
+  lsm_set_self_attr: 460,
+  lsm_list_modules: 461,
+  // Added in the hole after uretprobe (335) by a kernel newer than this review's base; not in Docker's allow-list.
+  uprobe: 336,
 };
+
+/** Unassigned x86_64 numbers inside the reviewed range (syscall_64.tbl leaves 337..423 empty). */
+export const UNASSIGNED_X86_64 = { first: 337, last: 423 } as const;
+
+/** `personality(2)` values Docker's default profile allows (PER_LINUX, UNAME26, PER_LINUX32, and both with UNAME26 / query). */
+export const PERSONALITY_ALLOWED = [0x0, 0x8, 0x20000, 0x20008, 0xffffffff] as const;
+const SYS_PERSONALITY_X86_64 = 135;
+
+/**
+ * `socket(2)` address families Docker's default profile allows (moby/profiles @ 9ee3204f):
+ * every family below 3 (AF_UNSPEC, AF_UNIX, AF_INET), plus this list. AF_ALG (38) and
+ * AF_VSOCK (40) are deliberately absent, as are AF_PACKET's neighbours Docker leaves out.
+ */
+export const SOCKET_FAMILIES_BELOW = 3;
+export const SOCKET_FAMILIES_ALLOWED = [7, 8, 9, 10, 13, 14, 15, 16, 17, 18, 21, 22, 24, 26, 27, 28, 29, 30, 31, 32, 33, 35, 36, 39, 41, 42, 43, 44, 45] as const;
+/** `socketpair(2)` families Docker allows: AF_UNIX and AF_TIPC. */
+export const SOCKETPAIR_FAMILIES_ALLOWED = [1, 30] as const;
+const SYS_SOCKET_X86_64 = 41;
+const SYS_SOCKETPAIR_X86_64 = 53;
+
+/**
+ * Highest x86_64 syscall number reviewed for this profile (`open_tree_attr`,
+ * Linux 6.15). Anything above is answered ENOSYS until it is reviewed.
+ */
+export const LAST_REVIEWED_X86_64 = 467;
 
 const SYS_CLONE_X86_64 = 56;
 const SYS_CLONE3_X86_64 = 435;
@@ -170,11 +244,34 @@ export function compileX86_64(): Insn[] {
     stmt(BPF_LD_W_ABS, OFF_NR),
     jump(BPF_JMP_JGE_K, X32_SYSCALL_BIT, 0, 1),
     stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS),
+    jump(BPF_JMP_JGE_K, LAST_REVIEWED_X86_64 + 1, 0, 1),
+    errno(ENOSYS),
+    // nr in [first, last]: nr >= first and not nr >= last + 1
+    jump(BPF_JMP_JGE_K, UNASSIGNED_X86_64.first, 0, 2),
+    jump(BPF_JMP_JGE_K, UNASSIGNED_X86_64.last + 1, 1, 0),
+    errno(ENOSYS),
   ];
   for (const nr of Object.values(DENIED_X86_64)) {
     insns.push(jump(BPF_JMP_JEQ_K, nr, 0, 1), errno(EPERM));
   }
   insns.push(jump(BPF_JMP_JEQ_K, SYS_CLONE3_X86_64, 0, 1), errno(ENOSYS));
+  // personality: allow the listed values of args[0], EPERM otherwise. Then reload nr.
+  const n = PERSONALITY_ALLOWED.length;
+  insns.push(jump(BPF_JMP_JEQ_K, SYS_PERSONALITY_X86_64, 0, n + 3), stmt(BPF_LD_W_ABS, OFF_ARG0_LO));
+  PERSONALITY_ALLOWED.forEach((v, i) => insns.push(jump(BPF_JMP_JEQ_K, v, n - i, 0)));
+  insns.push(errno(EPERM), stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+  // socket: family < 3 or listed => allow; otherwise EPERM. Each argument path returns, so
+  // a syscall that is not the one checked still has nr in the accumulator.
+  const fam = SOCKET_FAMILIES_ALLOWED.length;
+  insns.push(jump(BPF_JMP_JEQ_K, SYS_SOCKET_X86_64, 0, fam + 4), stmt(BPF_LD_W_ABS, OFF_ARG0_LO));
+  insns.push(jump(BPF_JMP_JGE_K, SOCKET_FAMILIES_BELOW, 0, fam + 1));
+  SOCKET_FAMILIES_ALLOWED.forEach((v, i) => insns.push(jump(BPF_JMP_JEQ_K, v, fam - i, 0)));
+  insns.push(errno(EPERM), stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+  // socketpair: listed families only.
+  const pf = SOCKETPAIR_FAMILIES_ALLOWED.length;
+  insns.push(jump(BPF_JMP_JEQ_K, SYS_SOCKETPAIR_X86_64, 0, pf + 3), stmt(BPF_LD_W_ABS, OFF_ARG0_LO));
+  SOCKETPAIR_FAMILIES_ALLOWED.forEach((v, i) => insns.push(jump(BPF_JMP_JEQ_K, v, pf - i, 0)));
+  insns.push(errno(EPERM), stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
   // clone: inspect flags (args[0]); the accumulator is reloaded with nr after.
   insns.push(
     jump(BPF_JMP_JEQ_K, SYS_CLONE_X86_64, 0, 3),
@@ -191,11 +288,11 @@ export function seccompProfile(arch: string = process.arch): SeccompProfile | nu
   if (arch !== 'x64') return null;
   const program = encode(compileX86_64());
   return {
-    name: 'wasla-tools-default/v1',
+    name: 'wasla-tools-default/v4',
     arch: 'x86_64',
     program,
     digest: `sha256:${createHash('sha256').update(program).digest('hex')}`,
-    denied: [...Object.keys(DENIED_X86_64), 'clone(namespace flags)', 'clone3(ENOSYS)'],
+    denied: [...Object.keys(DENIED_X86_64), 'clone(namespace flags)', 'clone3(ENOSYS)', 'personality(unlisted value)', 'socket(unlisted family: AF_ALG, AF_VSOCK, ...)', 'socketpair(unlisted family)', `nr ${UNASSIGNED_X86_64.first}..${UNASSIGNED_X86_64.last}(ENOSYS)`, `nr>${LAST_REVIEWED_X86_64}(ENOSYS)`],
   };
 }
 

@@ -3,6 +3,87 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-18 — seccomp v4: socket families filtered like Docker; the stated exception is withdrawn
+
+- **Review (round 12, #39).** The exception in v3 ("`socket`/`socketpair` allowed for every family; the empty network
+  namespace is the layer") was wrong for the two families that matter:
+  - AF_ALG (38) is the kernel crypto API, not a network family. Docker blocks it against CVE-2026-31431.
+  - AF_VSOCK (40) was not confined by network namespaces before Linux 7.0.
+
+  The v3 test even asserted that AF_VSOCK was allowed.
+- **Fix (`wasla-tools-default/v4`).**
+  - `socket` is allowed only for families below 3 or in `SOCKET_FAMILIES_ALLOWED`, which is Docker's list at moby `9ee3204f`.
+  - `socketpair` is allowed only for AF_UNIX (1) and AF_TIPC (30).
+  - Anything else gets EPERM.
+  - There is no remaining exception to Docker's capability-less profile on x86_64.
+- **Tests.**
+  - cBPF: every family 0..64 against the list; AF_ALG and AF_VSOCK refused; `socketpair` both ways; later rules intact (11 cBPF tests).
+  - Kernel: python3 inside the real sandbox gets EPERM for AF_ALG and AF_VSOCK, while AF_UNIX and AF_INET still work. This is measured by CI.
+- **Out of scope here, open:** the Firecracker guest. This profile is loaded only by the bwrap sandbox
+  (`src/runner/sandbox.ts:132`). Inside the guest, the tool runs as an unprivileged user under `guest/rootfs/agent.py`,
+  which loads no seccomp filter of its own. The KVM test's hostile tool (`tests/fixtures/vm/hostile.py:50-51`) tries
+  `AF_VSOCK` to CID 2 on ports 1080 and 22, but in a run without egress, where no vsock device exists.
+  - HYPOTHESIS (reviewer): with egress on, the tool can reach the host proxy on vsock 2:1080 directly,
+    bypassing the guest relay. It would still face the same allowlist proxy. UNVERIFIED.
+  - Next step, in a separate PR: run the hostile tool with egress on and record the result. If it can reach the
+    proxy, the agent applies a filter (or drops AF_VSOCK) for the tool user.
+
+## 2026-12-18 — seccomp v3: the Docker comparison is measured, and its one exception is stated
+
+- **Review (round 11, #39).** The claim "every denial of Docker's default profile that exists on x86_64 is
+  here" was false. The entry below even listed `personality` and the NUMA calls as not done, which
+  contradicts that line. The claim is withdrawn.
+- **Measured.** I compared moby/profiles `seccomp/default.json` @ `9ee3204f`, an allow-list, with linux
+  `syscall_64.tbl`, taking the x86_64 names up to 467. Rules gated on capabilities or arguments don't count,
+  because the sandbox runs `--cap-drop ALL`. 77 names are not allowed by Docker, and 19 of them were allowed
+  here:
+  - `get_mempolicy`, `mbind`, `set_mempolicy`, `set_mempolicy_home_node` (`CAP_SYS_NICE` in Docker);
+  - `lsm_get_self_attr`, `lsm_set_self_attr`, `lsm_list_modules` (`CAP_SYS_ADMIN`);
+  - `getpmsg`, `putpmsg`, `afs_syscall`, `tuxcall`, `security`, `vserver` (not implemented by Linux);
+  - `uprobe` (336). It was added in a hole inside the reviewed range, so the closed tail above 467 didn't catch it;
+  - `personality` (argument-filtered in Docker);
+  - `clone` and `clone3`, already handled by their own rules;
+  - `socket` and `socketpair` (address families filtered in Docker).
+- **Fix (`wasla-tools-default/v3`; the digest in the evidence changes).**
+  - The 14 names go into the table with EPERM.
+  - `personality` is allowed only for Docker's five values (`PERSONALITY_ALLOWED`), and gets EPERM otherwise.
+  - The unassigned block 337..423 gets ENOSYS.
+  - **Stated exception, not replicated:** `socket` and `socketpair` are allowed for every family. The
+    empty network namespace is the layer for that. This is written in the code header, in `docs/TOOL_PLANE.md`, and in a test that
+    asserts AF_VSOCK is allowed, so the exception is visible rather than silent.
+- **Tests** (`tests/runner-hardening.test.ts`, 8 → 10 cBPF tests):
+  - the measured Docker list, embedded with its commit;
+  - the five `personality` values against four refused values;
+  - the 337..423 block and its neighbours.
+
+  The 10 pass locally (`vitest -t "seccomp profile"`, node 20). The real sandbox runs node inside bwrap and is
+  measured by this PR's CI. **Impact on interpreters** (does anything call the NUMA or `personality`
+  values used by node or python?) is measured there, and is UNVERIFIED until it passes.
+
+## 2026-12-16 — seccomp: closed tail for unreviewed syscalls, deny-list gaps filled
+
+- Assessment of `main` f3ca8d6 (`src/runner/seccomp.ts`): the profile is a deny-list ending in
+  "allow everything else". Two concrete gaps:
+  1. any syscall number above the table (a syscall added by a newer host kernel) was allowed
+     before anyone reviewed it;
+  2. cross-process and mount-API syscalls added after the table were missing: `pidfd_getfd`
+     (copy another process's fd), `process_madvise`, `migrate_pages` (siblings of the denied
+     `process_vm_*` / `move_pages`), `quotactl_fd` (sibling of the denied `quotactl`), and
+     `open_tree_attr`.
+- Decision: keep a deny-list for the reviewed range rather than a full allow-list. The runner
+  executes arbitrary interpreters whose syscall needs vary by libc/runtime version, so an
+  allow-list breaks at run time in ways CI cannot cover. Close the open-ended part instead.
+  Every x86_64 denial of Docker's default profile is in the table (asserted by a test).
+- Fix: numbers above `LAST_REVIEWED_X86_64` (467, `open_tree_attr`, Linux 6.15) ⇒ ENOSYS (libc
+  falls back), the five syscalls above ⇒ EPERM, profile renamed `wasla-tools-default/v2` (its
+  digest in execution evidence changes accordingly).
+- Not done (left allowed, documented): `personality` argument filtering and the NUMA policy
+  calls (`mbind`, `set_mempolicy`, `get_mempolicy`), which Docker gates on capabilities. They
+  only affect the caller's own process.
+- Tests: `tests/runner-hardening.test.ts` (+2): closed tail (468…0x3fffffff ⇒ ENOSYS, the
+  reviewed range unchanged) and the Docker/added denial list. Both fail on the previous profile.
+  The kernel integration tests (real bwrap, node inside the sandbox) pass with v2.
+
 ## 2026-12-16 — Orchestrator plans and runs are bounded in memory
 
 - Audit of `main` f3ca8d6: `Orchestrator.plans`, `runs` and the plan inputs/digests
