@@ -17,6 +17,104 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
 - Tests: `tests/runner-hardening.test.ts` adds 18 non-public and 5 public cases; it fails on
   the previous classifier.
 
+## 2026-12-16 — Transition actor is the authenticated Core principal
+
+- Audit of `main` f3ca8d6: `POST /v1/tools/:id/transition` took `actor` from the JSON body and
+  checked it against `OPERATORS`. Anyone with the control token could write
+  `"actor":"<an operator>"` and disable or remove a tool as that operator; the audit row then
+  named the impersonated operator. Reproduced: the new test's forged request returned 200 and
+  the tool was `removed`.
+- Fix (`src/server.ts`): with Core configured (mandatory in production) the route needs the
+  caller's Core session with `tools.approve`; the actor is its `principal_id`; a body `actor`
+  that differs is refused `403 ACTOR_MISMATCH` and audited. Without Core (development) the body
+  actor is still required as before. `OPERATORS` therefore lists principal ids.
+- Tests: `tests/transition-actor.test.ts` (2): no session ⇒ 401, impersonation ⇒ 403, no
+  `tools.approve` ⇒ 403, principal not in `OPERATORS` ⇒ 403, operator ⇒ 200 with history and
+  audit naming the principal. Both fail on the previous handler.
+
+## 2026-12-16 — Start-up recovery reads the whole audit tail
+
+- Audit of `main` 31e24cac: recovery in `src/server.ts` read the entries after the state mark
+  with `audit.list({ after: from, limit: 1000 })`, and `AuditLog.list` caps `limit` at 1000
+  (`src/audit.ts`). Refused decisions do not write `state.json`, so 1000 of them between the
+  mark and a kill-switch engage whose state write failed hid the engage: the plane restarted
+  with the kill switch **released** (fail open). The outbox de-duplication had the same cap
+  (from entry 0), so an outbox replay on a log longer than 1000 entries could append twice.
+- Fix: recovery pages through every entry after the mark (`entriesAfter`).
+- Tests: `tests/audit-durability.test.ts` — "an engage more than 1000 entries after the state
+  mark is still re-applied on restart". Fails on `main` (restarted released), passes with the
+  fix. The outbox de-duplication uses the same helper; no separate test.
+- Review update 2026-12-16 (main f3ca8d6): recovery now reads the tail with `AuditLog.since(after)`
+  (one slice, uncapped; `seq` is `index + 1` by the chain check) instead of a 1000-entry paging loop,
+  and checks the tail is contiguous `after+1 … length` (no gap/overlap; a mismatch stops start-up).
+  No cursor loop remains, so no infinite loop is possible. Tests added: outbox de-dup beyond entry
+  1000; `since` boundaries 0/1/999/1000/1001/2000/2001 (and negative/fractional `after`); engage
+  beyond entry 2500 plus a torn tail on the same restart, then a second restart recovers nothing;
+  100 000-entry tail found in bounded time (local ~7.6 s for the whole test incl. writing the log;
+  the earlier paging loop ~12.7 s). With `main`'s `src/server.ts` the four recovery tests fail.
+
+## 2026-12-16 — Evidence store wired into the plane (directive §9.5)
+
+- Change: `src/evidence-store/replicator.ts` and `server.ts` wiring: background
+  replication of the evidence ledger and the audit chain, anchor check against the
+  WORM copy, `GET /v1/evidence-store/health`, production requires the store unless
+  `WASLA_EVIDENCE_STORE=off`. Store fixes: torn journal tail set aside, failed append
+  rolled back, `audit()` survives a throwing read, single-flight `retryPending()`,
+  unique spool temp names.
+- Tests: `tests/evidence-replication.test.ts` (20) and one end-to-end test in
+  `tests/evidence-store-s3.test.ts`, run locally against Versity Gateway v1.12.0
+  (release binary, not the pinned image) — 14 passed. Production provider: Unverified.
+
+## 2026-12-16 — Evidence storage to two independent destinations (directive §12)
+
+- Change: new `src/evidence-store/` — one `EvidenceDestination` interface (no delete),
+  a WASLA-host filesystem adapter, an S3 Object Lock (WORM) adapter written against
+  the S3 API (SigV4, no SDK), and `DualEvidenceStore` that writes both in parallel and
+  reports each destination separately (`complete` only when both acknowledged).
+  Retention is configuration with no default (`EVIDENCE_STORAGE.md` §5).
+- Tests: `tests/evidence-store.test.ts` (42, always run) and
+  `tests/evidence-store-s3.test.ts` (13) against a real S3-compatible server with
+  Object Lock (Versity Gateway v1.12.0, pinned by digest, loopback, random credentials),
+  new CI job `evidence store (S3 Object Lock, local gateway)` with `WASLA_REQUIRE_S3=1`.
+- Not done: wiring into `server.ts`; provider bucket, writer credential, host user and
+  retention values are owner actions. MinIO was not obtainable here (Docker Hub and
+  quay.io pulls refused, dl.min.io answers 410), so the real-server tests use Versity
+  Gateway. New risks T-13, T-14.
+
+## 2026-12-16 — Production posture fails closed: durable state, dispatch preflight, pipeline-only machine evidence
+
+- Audit of `main` f3ca8d6 (`src/server.ts`):
+  - Production started without `STATE_DIR` (only Core verifier and tool-access were required):
+    audit log, ledger and kill switch in memory; a restart came up with the kill switch released.
+  - The runner's isolation was checked only after a tool ran (`src/orchestrator.ts` `enforcementGaps`
+    on the result). A production plane pointed at a non-production runner (e.g.
+    `RUNNER_ALLOW_UNISOLATED=1` without `NODE_ENV=production`) dispatched the tool to the host; the
+    run was then marked failed, but the tool's effects had happened.
+  - Machine evidence (`scan`, `install`, `healthcheck`, …) was accepted from the admin token as well
+    as the pipeline token (`role !== 'evidence' && role !== 'admin'`), so the token that promotes a
+    tool could also attest its scan. And the entry point never read `EVIDENCE_TOKEN` /
+    `EVIDENCE_ISSUERS`, which `docs/INGESTION_RUNBOOK.md` documents (the runbook path did not work;
+    fail closed). The runbook's healthcheck `curl` had no `authorization` header.
+- Fix: production refuses to start without `STATE_DIR` and without an executor that reports
+  capabilities; `preflightExecutor` asks the runner before each dispatch and refuses
+  (`refused before dispatch: …`) unless `production: true`, runner kill switch released, tier runs
+  with the required boundary (`productionDispatchGap`); capabilities also report a non-production
+  runner as non-executable. Machine evidence only with the pipeline token;
+  `evidencePipelineFromEnv` wires `EVIDENCE_TOKEN`/`EVIDENCE_ISSUERS` (both or neither; token not
+  equal to `TOOL_PLANE_TOKEN`/`RUNNER_TOKEN`); `evidenceToken === adminToken` refused.
+- Tests: `tests/production-fail-closed.test.ts` (12) and `tests/server.test.ts` (admin token
+  refused for every machine kind). Mutations: removing the preflight fails 4 tests; removing the
+  `STATE_DIR` check fails 1; re-allowing the admin token fails 2; dropping the posture check fails 1.
+  Existing tests changed for the new requirement (not weakened): two production fixtures in
+  `tests/control-plane.test.ts` now pass a `stateDir` and mark the fake runner `production: true`;
+  the unnamed-issuer test in `tests/server.test.ts` posts with the pipeline token (it tests the
+  issuer check, which the admin token no longer reaches).
+- 2026-12-17, merged with `main` c34d5c7 (#33, evidence store): production now needs both `STATE_DIR` (this
+  change) and the evidence store or `WASLA_EVIDENCE_STORE=off` (#33). `createToolPlane` keeps both checks, STATE_DIR
+  first. Tests that start production with a state dir also opt out of the evidence store, and
+  `tests/evidence-replication.test.ts` passes a state dir and a capability-reporting executor so it still reaches the
+  evidence-store refusal it asserts.
+
 ## 2026-12-16 — Risk register ids are unique and gated
 
 - Audit of `main` 31e24cac: `docs/RISK_REGISTER.md` had two `T-5` rows (line 6, guest memory
@@ -31,6 +129,7 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
 - Review 2026-12-16 (main beb703cc): the gate only looked at rows starting with `T-`, so a
   row with any other id (`X-9`, empty) was skipped instead of refused. Every table body row
   is now checked; test case added (fails with the earlier gate).
+
 ## 2026-12-16 — Malformed request target no longer kills the plane or the runner
 
 - Audit of `main` 31e24cac: `src/server.ts` built `new URL(req.url ?? '/', 'http://localhost')`
