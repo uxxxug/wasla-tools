@@ -21,6 +21,12 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
   the runner entry points without a posture now pass `WASLA_TOOLS_ENV=development` explicitly
   (same posture as before, now stated). `scripts/posture-smoke.mjs` (CI, after build) runs 7
   refusals on `dist/`; on the previous build 7/7 fail (the plane starts listening).
+- After merging main `616b87fd`, the smoke's production case failed in CI on #37. The
+  production entry point now builds the evidence store before the plane, so with nothing
+  configured the first refusal is `WASLA_EVIDENCE_STATE_DIR is not set`, not the missing Core
+  verifier. The smoke now has both cases: production with nothing set refuses on the evidence
+  store, and production with `WASLA_EVIDENCE_STORE=off` (this smoke in CI only) refuses on the
+  Core verifier. 8 refusals, 8/8 locally on the rebuilt `dist/`.
 
 ## 2026-12-16 — Egress filter recognises every IPv6 spelling of a non-public address
 
