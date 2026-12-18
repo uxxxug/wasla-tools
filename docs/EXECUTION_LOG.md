@@ -35,6 +35,22 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
   - KVM: the hostile tool with and without egress must see EPERM for AF_VSOCK/AF_ALG and `Seccomp: 2`.
 - **Guest re-pin.** The agent digest is in `guest/IMAGE.json`. The rootfs digest is learned from the reproducible CI build;
   see PR #42 for the run.
+## 2026-12-18 — production refuses a runner URL that would send the runner token in clear text
+
+- **Finding (audit, P2).** `CORE_URL` must be https in production (`src/server.ts`), but `RUNNER_URL`
+  (control plane → runner) and `RUNNER_VM_URL` (runner → VM runner host) were not checked. `runnerClient`
+  (`src/runner/client.ts`) sends `Authorization: Bearer <RUNNER_TOKEN>` on every call, so an `http://` URL to
+  another host would put the token on the network in clear text. The runners themselves serve plain HTTP and
+  bind 127.0.0.1 by default (`src/runner/main.ts`, `src/runner/vm/main.ts`), so the default deployment was not affected.
+- **Fix.** `runnerUrlTransportGap(url)` in `src/runner/client.ts`: https is accepted; plain http only to a
+  loopback host (127.0.0.0/8, `::1`, `localhost`); credentials in the URL and other schemes are refused.
+  `createToolPlane` (production, no injected executor) and `runnerFromEnv` (production) refuse to start on a gap.
+  Development is unchanged.
+- **Tests.** `tests/runner-url-transport.test.ts` (18): accepted/refused URL table, including
+  `127.0.0.1.evil.example` and `0.0.0.0`; both start refusals. Mutation-checked: with either refusal disabled,
+  the matching test fails.
+- **Open (owner decision, not taken here):** a cross-host runner needs a TLS terminator in front of the runner; this
+  change only refuses the unsafe configuration.
 
 ## 2026-12-18 — Risk T-15 recorded: Firecracker guest tool user has no seccomp filter (follow-up to #39)
 
