@@ -51,7 +51,7 @@ import { isolationProfile } from './policy.js';
 import { planInstall, supportedKinds } from './adapters/index.js';
 import { manifestProblems } from './validate.js';
 import { SnapshotStore, StoreError, type PlaneSnapshot } from './store.js';
-import { runnerClient } from './runner/client.js';
+import { runnerClient, runnerUrlTransportGap } from './runner/client.js';
 import { correlationIdOf } from './runner/http.js';
 import { AuditError, AuditLog, type AuditAction, type AuditActor, type AuditEntry, type AuditFs, type AuditInput } from './audit.js';
 import { ApprovalStore, ControlError, KillSwitch, inputsDigestOf, isKillSwitchState, DEFAULT_APPROVAL_TTL_MS, MAX_APPROVAL_TTL_MS, type ApprovalStatus } from './control.js';
@@ -524,6 +524,10 @@ export function createToolPlane(options: ServerOptions) {
   /** Approvers can be told apart from everyone else only by Core: a tool-permission check or explicit approver rules. */
   const approverRuleConfigured = Boolean(options.toolAccess) || Boolean(approveAuthorization.requiredPermission) || Boolean(approveAuthorization.allowedRoles?.length);
   const approvalsEnabled = Boolean(options.coreIdentity) && approverRuleConfigured;
+  if (production && !options.executor && options.runnerUrl) {
+    const gap = runnerUrlTransportGap(options.runnerUrl);
+    if (gap) throw new Error(`production: RUNNER_URL ${gap}`);
+  }
   const baseExecutor = options.executor ?? remoteExecutor(options);
   if (production && !baseExecutor.capabilities) {
     throw new Error('production requires an executor that reports its capabilities: nothing is dispatched to a runner whose isolation is unknown');

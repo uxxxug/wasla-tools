@@ -29,7 +29,7 @@
 
 import { readFileSync } from 'node:fs';
 import { createRunnerServer } from './http.js';
-import { runnerClient } from './client.js';
+import { runnerClient, runnerUrlTransportGap } from './client.js';
 import { createLocalRunner, type RunnerCommand } from './local.js';
 import { createSandboxRunner, sandboxAvailable } from './sandbox.js';
 import { createTieredExecutor } from './tiered.js';
@@ -57,6 +57,10 @@ export function runnerFromEnv(env: NodeJS.ProcessEnv = process.env) {
   const production = postureFromEnv(env) === 'production';
   if (production && env.RUNNER_ALLOW_UNISOLATED === '1') {
     throw new Error('RUNNER_ALLOW_UNISOLATED is refused in production');
+  }
+  if (production && env.RUNNER_VM_URL) {
+    const gap = runnerUrlTransportGap(env.RUNNER_VM_URL);
+    if (gap) throw new Error(`production: RUNNER_VM_URL ${gap}`);
   }
   const vm = env.RUNNER_VM_URL ? runnerClient({ url: env.RUNNER_VM_URL, token: env.RUNNER_VM_TOKEN }) : undefined;
   let mode: 'sandbox' | 'unisolated';

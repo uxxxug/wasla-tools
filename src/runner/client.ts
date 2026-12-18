@@ -18,6 +18,28 @@ export interface RunnerClientOptions {
   controlTimeoutMs?: number;
 }
 
+/**
+ * Why `url` must not carry a runner bearer token in production; null when it may.
+ *
+ * The client sends `Authorization: Bearer <token>` on every call. Plain HTTP is
+ * accepted only to a loopback host (127.0.0.0/8, ::1, localhost), where the
+ * token never leaves the machine; any other host needs https.
+ */
+export function runnerUrlTransportGap(url: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return 'is not a valid URL';
+  }
+  if (parsed.username || parsed.password) return 'must not embed credentials';
+  if (parsed.protocol === 'https:') return null;
+  if (parsed.protocol !== 'http:') return `must be http(s), got ${parsed.protocol}`;
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (host === 'localhost' || host === '::1' || /^127(\.\d{1,3}){3}$/.test(host)) return null;
+  return `must be https unless the host is loopback (got http://${parsed.host}): the runner token would cross the network in clear text`;
+}
+
 const RISKS = ['low', 'medium', 'high', 'critical'] as const;
 
 /** Validates a runner's capability report; anything outside the shape is an error, never a partial answer. */

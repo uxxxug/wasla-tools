@@ -3,6 +3,23 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-18 — production refuses a runner URL that would send the runner token in clear text
+
+- **Finding (audit, P2).** `CORE_URL` must be https in production (`src/server.ts`), but `RUNNER_URL`
+  (control plane → runner) and `RUNNER_VM_URL` (runner → VM runner host) were not checked. `runnerClient`
+  (`src/runner/client.ts`) sends `Authorization: Bearer <RUNNER_TOKEN>` on every call, so an `http://` URL to
+  another host would put the token on the network in clear text. The runners themselves serve plain HTTP and
+  bind 127.0.0.1 by default (`src/runner/main.ts`, `src/runner/vm/main.ts`), so the default deployment was not affected.
+- **Fix.** `runnerUrlTransportGap(url)` in `src/runner/client.ts`: https is accepted; plain http only to a
+  loopback host (127.0.0.0/8, `::1`, `localhost`); credentials in the URL and other schemes are refused.
+  `createToolPlane` (production, no injected executor) and `runnerFromEnv` (production) refuse to start on a gap.
+  Development is unchanged.
+- **Tests.** `tests/runner-url-transport.test.ts` (18): accepted/refused URL table, including
+  `127.0.0.1.evil.example` and `0.0.0.0`; both start refusals. Mutation-checked: with either refusal disabled,
+  the matching test fails.
+- **Open (owner decision, not taken here):** a cross-host runner needs a TLS terminator in front of the runner; this
+  change only refuses the unsafe configuration.
+
 ## 2026-12-18 — seccomp v4: socket families filtered like Docker; the stated exception is withdrawn
 
 - **Review (round 12, #39).** The exception in v3 ("`socket`/`socketpair` allowed for every family; the empty network
