@@ -20,7 +20,7 @@
  * | `RUNNER_VM_WORK_DIR` | parent of per-run work directories (default `<tmp>/wasla-vm`) |
  * | `RUNNER_KVM_PATH` | KVM device to probe; default `/dev/kvm` |
  * | `RUNNER_VM_BWRAP` | bubblewrap used to jail the VMM (new user/mount/PID/net/IPC/UTS/cgroup namespaces); default `/usr/bin/bwrap`. The jail is always on; the runner refuses to start if it cannot be built |
- * | `NODE_ENV=production` or `RUNNER_PRODUCTION=1` | production posture |
+ * | `WASLA_TOOLS_ENV` | `production` or `development`, required unless `NODE_ENV=production`/`RUNNER_PRODUCTION=1` (then production); contradictions refused (`src/posture.ts`) |
  * | `RUNNER_PORT` / `RUNNER_HOST` | listen address; default `127.0.0.1:9200` |
  *
  * The digests in the environment are the deployment's pins; `image.json` in
@@ -37,6 +37,7 @@ import { createRunnerServer } from '../http.js';
 import { createVMExecutor } from './backend.js';
 import { type GuestImage } from './contracts.js';
 import { type FirecrackerAssets, type VMCommand, firecrackerBackend, firecrackerCapability, probeVmmJail } from './firecracker.js';
+import { postureFromEnv } from '../../posture.js';
 
 interface GuestDirDescription {
   image: GuestImage;
@@ -55,7 +56,7 @@ export function vmRunnerFromEnv(env: NodeJS.ProcessEnv = process.env) {
     vmmDigest: env.RUNNER_GUEST_VMM_DIGEST ?? '',
     vmmSeccompDigest: env.RUNNER_GUEST_SECCOMP_DIGEST ?? '',
   };
-  const production = env.NODE_ENV === 'production' || env.RUNNER_PRODUCTION === '1';
+  const production = postureFromEnv(env) === 'production';
   const dir = env.RUNNER_GUEST_DIR;
   let assets: FirecrackerAssets | undefined;
   let description: GuestDirDescription | undefined;

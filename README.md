@@ -111,6 +111,11 @@ cached. The principal's ids (never the credential) and the request's
 to every `execution` evidence record. The correlation id is also forwarded to
 Core and to the runner.
 
+The posture is explicit: set `WASLA_TOOLS_ENV=production` or
+`WASLA_TOOLS_ENV=development` (`NODE_ENV=production` alone still means
+production). The plane and the runners refuse to start when it is missing,
+contradictory or unknown (`src/posture.ts`).
+
 | Variable | Meaning |
 | --- | --- |
 | `CORE_URL` | Core origin. Mandatory with `NODE_ENV=production` (https), otherwise the plane refuses to start |

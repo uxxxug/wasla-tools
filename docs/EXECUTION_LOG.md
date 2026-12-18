@@ -3,6 +3,31 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-16 — Deployment posture is explicit; development is never the silent default
+
+- Audit of `main` f3ca8d6: the control plane (`src/server.ts` entry point and the
+  `createToolPlane` default), the runner (`src/runner/main.ts`) and the VM runner
+  (`src/runner/vm/main.ts`) inferred production only from `NODE_ENV=production`
+  (runners also `RUNNER_PRODUCTION=1`). A deployment that forgot the variable ran in the
+  development posture: no Core requirement, no cgroup/egress requirement, no attested
+  isolation. No error, no log line. Reproduced on the built `dist/`: `node dist/server.js`
+  with only `TOOL_PLANE_TOKEN` started listening.
+- Fix: `src/posture.ts`. `WASLA_TOOLS_ENV` is `production` or `development`. Unset with no
+  production signal, `development` contradicted by `NODE_ENV=production` /
+  `RUNNER_PRODUCTION=1`, or any other value ⇒ the entry point refuses to start. The legacy
+  signals alone still mean production (the stricter reading). The `createToolPlane` default
+  also honours `WASLA_TOOLS_ENV=production`.
+- Tests: `tests/posture.test.ts` (4) and a case in `tests/runner-main.test.ts`. Tests that call
+  the runner entry points without a posture now pass `WASLA_TOOLS_ENV=development` explicitly
+  (same posture as before, now stated). `scripts/posture-smoke.mjs` (CI, after build) runs 7
+  refusals on `dist/`; on the previous build 7/7 fail (the plane starts listening).
+- After merging main `616b87fd`, the smoke's production case failed in CI on #37. The
+  production entry point now builds the evidence store before the plane, so with nothing
+  configured the first refusal is `WASLA_EVIDENCE_STATE_DIR is not set`, not the missing Core
+  verifier. The smoke now has both cases: production with nothing set refuses on the evidence
+  store, and production with `WASLA_EVIDENCE_STORE=off` (this smoke in CI only) refuses on the
+  Core verifier. 8 refusals, 8/8 locally on the rebuilt `dist/`.
+
 ## 2026-12-16 — Egress filter recognises every IPv6 spelling of a non-public address
 
 - Audit of `main`: `isNonPublicAddress` in `src/runner/egress.ts` unwrapped only the dotted

@@ -102,6 +102,13 @@ call the control plane.
 
 ## 5. Control plane
 
+Every entry point (control plane, runner, VM runner) needs an explicit posture:
+`WASLA_TOOLS_ENV=production` (or the legacy `NODE_ENV=production` /
+`RUNNER_PRODUCTION=1`, read as production). Unset, `WASLA_TOOLS_ENV=development`
+together with a production signal, or any other value: the process refuses to
+start (`src/posture.ts`, `scripts/posture-smoke.mjs` in CI). Development is never
+the silent default.
+
 | Requirement | Why |
 | --- | --- |
 | `NODE_ENV=production` on the control plane | runs are verified only if the runner's attested enforcement meets the tool's tier |

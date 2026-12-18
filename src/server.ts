@@ -70,6 +70,7 @@ import {
   type ToolAccessChecker,
   type ToolPermission,
 } from './identity.js';
+import { postureFromEnv, productionSignalled } from './posture.js';
 
 /** Header carrying the caller's own Core session credential (`Bearer <token>` or bare). */
 export const CORE_SESSION_HEADER = 'x-wasla-core-session';
@@ -109,7 +110,8 @@ export interface ServerOptions {
   /**
    * Production posture: a run is verified only when the runner attests
    * enforcement that meets the tool's risk tier (cgroups mandatory for every
-   * tier). Defaults to `NODE_ENV === 'production'`.
+   * tier). Defaults to `productionSignalled(process.env)` (`src/posture.ts`); the
+   * entry point always passes it from `postureFromEnv`.
    */
   production?: boolean;
   /**
@@ -485,7 +487,7 @@ export function createToolPlane(options: ServerOptions) {
     if (recovered || (store && !mark && snapshot)) persist();
   }
 
-  const production = options.production ?? process.env.NODE_ENV === 'production';
+  const production = options.production ?? productionSignalled(process.env);
   if (production && !options.coreIdentity) {
     throw new Error('production requires a Core identity verifier (CORE_URL): runs must be bound to a Core principal');
   }
@@ -1253,7 +1255,13 @@ if (isMain) {
     process.stderr.write('TOOL_PLANE_TOKEN is required\n');
     process.exit(1);
   }
-  const production = process.env.NODE_ENV === 'production';
+  let production: boolean;
+  try {
+    production = postureFromEnv(process.env) === 'production';
+  } catch (error) {
+    process.stderr.write(`${(error as Error).message}\n`);
+    process.exit(1);
+  }
   const coreUrl = process.env.CORE_URL;
   if (coreUrl && production && !coreUrl.startsWith('https://')) {
     process.stderr.write('CORE_URL must be https in production\n');
