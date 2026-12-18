@@ -3,6 +3,22 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-16 — Orchestrator plans and runs are bounded in memory
+
+- Audit of `main` f3ca8d6: `Orchestrator.plans`, `runs` and the plan inputs/digests
+  (`src/orchestrator.ts`) were `Map`s that only ever grew: every `POST /v1/plans` and every
+  run stayed for the life of the process. Only the per-client rate limit slowed a control-token
+  holder or a buggy client from exhausting memory.
+- Fix: `OrchestratorDeps.limits` (defaults `DEFAULT_LIMITS`: 10 000 plans, 10 000 runs). At the
+  bound the oldest plan without a running run, and the oldest ended run, is forgotten from
+  memory. Its evidence and audit entries are untouched. If every plan has a running run, or every
+  run is running, the new one is refused with `PLAN_LIMIT` / `RUN_LIMIT` (HTTP 503). The run route
+  checks capacity before its write-ahead `run.requested` entry, so a refusal leaves no
+  orphan entry. A forgotten plan's pending approval can no longer be consumed (`unknown plan`):
+  fail closed.
+- Tests: `tests/orchestrator-limits.test.ts` (5). All fail on the previous orchestrator.
+  Mutations caught: evicting a plan in use, and evicting a running run.
+
 ## 2026-12-16 — Deployment posture is explicit; development is never the silent default
 
 - Audit of `main` f3ca8d6: the control plane (`src/server.ts` entry point and the

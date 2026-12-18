@@ -952,6 +952,8 @@ export function createToolPlane(options: ServerOptions) {
           record({ action: 'run.refused', outcome: 'refused', actor: actorOf(role, initiator), subject: planId, correlationId, detail: { code: 'KILL_SWITCH_ENGAGED', reason: killSwitch.state().reason } });
           throw new HttpError(`kill switch engaged: ${killSwitch.state().reason}`, 423, 'KILL_SWITCH_ENGAGED');
         }
+        // Refused before the write-ahead entry, so no `run.requested` is left without a run.
+        orchestrator.assertRunCapacity();
         // Write-ahead: the request is durable before anything runs.
         record({ action: 'run.requested', outcome: 'accepted', actor: actorOf(role, initiator), subject: planId, correlationId, detail: { inputsDigest: orchestrator.planInputsDigest(planId) } });
         const { record: live, done } = orchestrator.start(plan, { correlationId, ...(initiator ? { initiator } : {}) });
@@ -1199,7 +1201,9 @@ export function createToolPlane(options: ServerOptions) {
             ? 422
             : known.code === 'ACTOR_UNAUTHORIZED' || known.code === 'ACTOR_REQUIRED'
               ? 403
-              : 400;
+              : known.code === 'PLAN_LIMIT' || known.code === 'RUN_LIMIT'
+                ? 503
+                : 400;
       return json(res, status, { error: known.code ?? 'bad_request', message: known.message });
     }
   };
