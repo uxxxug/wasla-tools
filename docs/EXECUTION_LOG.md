@@ -20,6 +20,19 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
 - **Open (owner decision, not taken here):** a cross-host runner needs a TLS terminator in front of the runner; this
   change only refuses the unsafe configuration.
 
+## 2026-12-18 — Risk T-15 recorded: Firecracker guest tool user has no seccomp filter (follow-up to #39)
+
+- **Why.** Reviewer condition on the #39 approval (`d479ca08`, merged as main `6ad4b09e`): record the guest gap
+  as an open risk before the next tools PR, linked to #39.
+- **Recorded as [`RISK_REGISTER.md`](RISK_REGISTER.md) T-15 (open).**
+  - FACT: the seccomp profile is loaded only by the bwrap sandbox (`src/runner/sandbox.ts:132`).
+  - FACT: inside the Firecracker guest the tool runs as an unprivileged user under `guest/rootfs/agent.py`
+    (`setgid`/`setuid` at :309-310), which installs no seccomp filter.
+  - FACT: `tests/fixtures/vm/hostile.py:50-51` tries AF_VSOCK to CID 2 (ports 1080, 22), but no KVM test runs it with egress on.
+  - HYPOTHESIS: with egress on, the tool may reach the host egress proxy on vsock 2:1080 directly. UNVERIFIED.
+- **Next.** A separate PR: guest-side filter (or AF_VSOCK drop) for the tool user, and a KVM test running the hostile
+  tool with egress on. No code change in this entry.
+
 ## 2026-12-18 — seccomp v4: socket families filtered like Docker; the stated exception is withdrawn
 
 - **Review (round 12, #39).** The exception in v3 ("`socket`/`socketpair` allowed for every family; the empty network
