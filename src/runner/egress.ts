@@ -84,6 +84,26 @@ const V4_BLOCKED: Array<[string, number]> = [
   ['240.0.0.0', 4],
 ];
 
+/** The eight 16-bit groups of an IPv6 address (embedded dotted IPv4 and `::` expanded); null if malformed. */
+function ipv6Groups(ip: string): number[] | null {
+  let text = ip.toLowerCase().split('%')[0]!;
+  const dotted = /(\d+\.\d+\.\d+\.\d+)$/.exec(text);
+  if (dotted) {
+    if (isIP(dotted[1]!) !== 4) return null;
+    const n = v4ToInt(dotted[1]!);
+    text = `${text.slice(0, -dotted[1]!.length)}${(n >>> 16).toString(16)}:${(n & 0xffff).toString(16)}`;
+  }
+  const halves = text.split('::');
+  if (halves.length > 2) return null;
+  const parse = (part: string) => (part === '' ? [] : part.split(':').map((h) => (/^[0-9a-f]{1,4}$/.test(h) ? parseInt(h, 16) : NaN)));
+  const head = parse(halves[0]!);
+  const tail = halves.length === 2 ? parse(halves[1]!) : [];
+  const fill = halves.length === 2 ? 8 - head.length - tail.length : 0;
+  if (fill < 0 || (halves.length === 1 && head.length !== 8)) return null;
+  const groups = [...head, ...new Array<number>(fill).fill(0), ...tail];
+  return groups.length === 8 && groups.every((x) => Number.isInteger(x)) ? groups : null;
+}
+
 /** True for addresses a tool must never reach through the proxy. */
 export function isNonPublicAddress(ip: string): boolean {
   const family = isIP(ip);
@@ -92,15 +112,25 @@ export function isNonPublicAddress(ip: string): boolean {
     return V4_BLOCKED.some(([base, bits]) => (n >>> (32 - bits)) === (v4ToInt(base) >>> (32 - bits)));
   }
   if (family === 6) {
-    const lower = ip.toLowerCase();
-    if (lower === '::' || lower === '::1') return true;
-    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(lower);
-    if (mapped) return isNonPublicAddress(mapped[1]!);
-    const first = parseInt(lower.split(':')[0] || '0', 16);
-    if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
-    if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-    if ((first & 0xff00) === 0xff00) return true; // multicast
-    if (lower.startsWith('64:ff9b:') || lower.startsWith('2001:db8:')) return true;
+    const g = ipv6Groups(ip);
+    if (!g) return true;
+    const zero = (from: number, to: number) => g.slice(from, to).every((x) => x === 0);
+    const v4 = (hi: number, lo: number) => `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
+    if (zero(0, 8)) return true; // :: unspecified
+    if (zero(0, 7) && g[7] === 1) return true; // ::1 loopback
+    if (zero(0, 5) && g[5] === 0xffff) return isNonPublicAddress(v4(g[6]!, g[7]!)); // ::ffff:0:0/96 IPv4-mapped (any spelling)
+    if (zero(0, 6)) return true; // ::/96 IPv4-compatible (deprecated) — never a public destination
+    if (zero(0, 4) && g[4] === 0xffff && g[5] === 0) return true; // ::ffff:0:0:0/96 IPv4-translated
+    if (g[0] === 0x64 && g[1] === 0xff9b) return true; // 64:ff9b::/96 and 64:ff9b:1::/48 NAT64
+    if (g[0] === 0x100 && zero(1, 4)) return true; // 100::/64 discard
+    if (g[0] === 0x2001 && g[1]! < 0x200) return true; // 2001::/23 IETF special purpose (Teredo, ORCHID, benchmarking)
+    if (g[0] === 0x2001 && g[1] === 0xdb8) return true; // 2001:db8::/32 documentation
+    if (g[0] === 0x2002) return true; // 2002::/16 6to4 (embeds an IPv4 address; deprecated)
+    if (g[0] === 0x3fff && g[1]! < 0x1000) return true; // 3fff::/20 documentation
+    if ((g[0]! & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+    if ((g[0]! & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((g[0]! & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local (deprecated)
+    if ((g[0]! & 0xff00) === 0xff00) return true; // ff00::/8 multicast
     return false;
   }
   return true;

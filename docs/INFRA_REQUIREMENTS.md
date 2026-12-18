@@ -115,5 +115,6 @@ the silent default.
 | `RUNNER_URL`, `RUNNER_TOKEN` | the control plane never executes tools itself |
 | `CORE_URL` (https) reachable from the control plane | every run is bound to a Core principal via `GET /v1/sessions/current`; production refuses to start without it |
 | Core with `POST /v1/tools/access/check` (wasla-core PR #130, ADR 0033) | `tools.execute` / `tools.approve` are decided by Core per request; production refuses to start without it, and a Core without the route refuses every run (404 ⇒ 503) |
-| Durable `STATE_DIR` on a local disk with `fsync` | audit log, kill-switch state and approvals live there; a broken audit chain stops the plane from starting |
+| Durable `STATE_DIR` on a local disk with `fsync` | audit log, kill-switch state and approvals live there; a broken audit chain stops the plane from starting; production refuses to start without it |
+| Runner in production posture (`NODE_ENV=production` or `RUNNER_PRODUCTION=1`) | a production plane checks the runner's capabilities before each dispatch and refuses a runner that is not in production posture or lacks the tier's boundary |
 | Network path control plane → runner only | the runner port must not be reachable from tools or the internet |

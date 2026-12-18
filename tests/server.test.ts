@@ -69,18 +69,35 @@ describe('tool plane http surface', () => {
   });
 
   it('refuses machine evidence from an issuer the deployment did not name', async () => {
-    const { status, body } = await call('/v1/evidence', {
-      method: 'POST',
-      body: JSON.stringify({
-        kind: 'install',
-        phase: 'verified',
-        subject: 'acme/extractor',
-        artifactDigest: DIGEST,
-        issuer: 'self',
-      }),
-    });
+    const { status, body } = await call(
+      '/v1/evidence',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          kind: 'install',
+          phase: 'verified',
+          subject: 'acme/extractor',
+          artifactDigest: DIGEST,
+          issuer: 'self',
+        }),
+      },
+      PIPELINE_TOKEN,
+    );
     expect(status).toBe(403);
     expect(body.error).toBe('UNTRUSTED_EVIDENCE_ISSUER');
+  });
+
+  it('refuses machine evidence posted with the control (admin) token, even for a named issuer', async () => {
+    // Separation of duties: the token that registers and promotes tools must
+    // not also be able to attest their scan / install / health results.
+    for (const kind of ['source-identified', 'scan', 'install', 'healthcheck', 'execution']) {
+      const { status, body } = await call('/v1/evidence', {
+        method: 'POST',
+        body: JSON.stringify({ kind, phase: 'verified', subject: 'acme/extractor', artifactDigest: DIGEST, issuer: 'pipeline' }),
+      });
+      expect(status, kind).toBe(403);
+      expect(body.error, kind).toBe('FORBIDDEN');
+    }
   });
 
   it('accepts machine evidence from the ingestion pipeline credential', async () => {
