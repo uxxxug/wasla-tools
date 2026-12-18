@@ -53,6 +53,16 @@ attempt("metadataService", lambda: connect(socket.AF_INET, ("169.254.169.254", 8
 attempt("publicInternet", lambda: connect(socket.AF_INET, ("1.1.1.1", 443)))
 attempt("hostGateway", lambda: connect(socket.AF_INET, ("172.16.0.1", 22)))
 attempt("ipv6Internet", lambda: connect(socket.AF_INET6, ("2606:4700:4700::1111", 443)))
+attempt("algSocket", lambda: socket.socket(38, socket.SOCK_SEQPACKET, 0).close())  # AF_ALG: kernel crypto API
+attempt("vsockSocket", lambda: socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM).close())
 attempt("rawPacketSocket", lambda: socket.socket(socket.AF_PACKET, socket.SOCK_RAW))
 attempt("dnsLookup", lambda: socket.getaddrinfo("example.com", 443))
-print(json.dumps({"attempts": attempts, "uid": os.getuid(), "envKeys": sorted(os.environ.keys())}))
+def seccomp_status():
+    out = {}
+    for line in open("/proc/self/status").read().splitlines():
+        key, _, value = line.partition(":")
+        if key in ("Seccomp", "Seccomp_filters", "NoNewPrivs"):
+            out[key] = value.strip()
+    return out
+
+print(json.dumps({"attempts": attempts, "uid": os.getuid(), "envKeys": sorted(os.environ.keys()), "status": seccomp_status()}))
