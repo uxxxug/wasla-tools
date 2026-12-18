@@ -44,6 +44,7 @@ import { type GuestImage, type VMAttestation, type VMEgressDecision, type VMExec
 import { type GuestJob, type GuestResult, readResultDrive, writeJobDrive, writeOutputDrive } from './guest-protocol.js';
 import { type CgroupProbe, type CgroupUsage, type RunCgroup, createRunCgroup, probeCgroupParent } from '../cgroup.js';
 import { type EgressProxy, parseAllowlist, startEgressProxy } from '../egress.js';
+import { seccompProfile } from '../seccomp.js';
 
 /** Default kernel command line; the pinned image (`guest/IMAGE.json` `bootArgs`) normally supplies it. */
 export const DEFAULT_BOOT_ARGS =
@@ -450,6 +451,12 @@ export function firecrackerBackend(options: FirecrackerOptions): FirecrackerBack
         ? { ...JAIL, job: `${JAIL.work}/job.img`, out: `${JAIL.work}/out.img`, config: `${JAIL.work}/vm.json`, vsock: `${JAIL.work}/v.sock` }
         : { ...assets, work, job: jobPath, out: outPath, config: configPath, vsock: vsockPath };
       const toolMemoryMb = iso.memoryMb - VM_GUEST_RESERVE_MB;
+      // The guest is x86_64 (guest/IMAGE.json); the tool user gets the same filter the bwrap sandbox loads (T-15).
+      const toolFilter = seccompProfile('x64');
+      if (!toolFilter) {
+        await cleanup();
+        return refuse('no seccomp profile for the guest tool user', measured);
+      }
       try {
         const job: GuestJob = {
           v: 1,
@@ -467,6 +474,7 @@ export function firecrackerBackend(options: FirecrackerOptions): FirecrackerBack
           toolMemoryMb,
           workspace: iso.filesystem === 'workspace',
           ...(egressOn ? { egress: { listenPort: GUEST_RELAY_PORT, vsockPort: VSOCK_EGRESS_PORT } } : {}),
+          toolSeccomp: { name: toolFilter.name, digest: toolFilter.digest, b64: toolFilter.program.toString('base64') },
         };
         writeJobDrive(jobPath, job);
         writeOutputDrive(outPath, maxOutputBytes);
@@ -618,6 +626,14 @@ export function firecrackerBackend(options: FirecrackerOptions): FirecrackerBack
       if (guest.artifactDigest !== request.expectedDigest) return fail('failed', `guest measured artifact ${guest.artifactDigest ?? 'nothing'}, reviewed ${request.expectedDigest}`);
       if (guest.status === 'artifact-mismatch') return fail('failed', 'guest refused the artifact: digest mismatch');
       if (guest.status === 'spawn-failed') return fail('failed', `tool did not start in the guest: ${guest.detail ?? ''}`);
+      // T-15: the tool ran under the filter the host sent, observed on the tool process itself.
+      const sc = guest.toolSeccomp;
+      if (!sc) return fail('failed', 'guest reported no tool seccomp filter; the tool was not filtered');
+      vmFacts.toolSeccomp = sc;
+      if (sc.digest !== toolFilter.digest) return fail('failed', `guest tool seccomp filter ${sc.digest} is not the requested ${toolFilter.digest}`);
+      if (sc.mode !== 2 || sc.noNewPrivs !== 1 || !(sc.filters !== null && sc.filters >= 1)) {
+        return fail('failed', `tool process was not observed under a seccomp filter (Seccomp ${sc.mode}, NoNewPrivs ${sc.noNewPrivs}, filters ${sc.filters})`);
+      }
       if (guest.artifactDigestAfter !== request.expectedDigest) return fail('failed', 'artifact changed inside the guest during the run');
       const g = guest.guest;
       if (!g) return fail('failed', 'guest result has no guest facts');

@@ -3,6 +3,39 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-18 — T-15: the tool user inside the Firecracker guest gets the sandbox seccomp filter (PR #42)
+
+- **Measured first (FACT).** Commit `966d2684` changed the tests only. `hostile.py` now also tries `socket(AF_VSOCK)`
+  and `socket(AF_ALG)` and reports its `/proc/self/status`. The new KVM test runs it with egress on.
+  Result in [run 50256169270](https://github.com/waslah-app/tools/actions/runs/50256169270), job `vm isolation`:
+  - with egress on, `vsockHost`, a direct `connect((2, 1080))` to the host egress proxy, was **ALLOWED**. The
+    reviewer's hypothesis held: the tool could bypass the guest relay. It still faced the same allowlist proxy.
+  - without egress, `socket(AF_VSOCK)` was ALLOWED. `connect` failed only because no vsock device exists.
+  - AF_ALG was already refused by the guest kernel.
+- **Fix.**
+  - `guest/rootfs/agent.py` `ToolSeccomp`: the host sends the bwrap profile in the job as `toolSeccomp`:
+    the same `seccompProfile()` cBPF, `wasla-tools-default/v4`, which refuses AF_VSOCK/AF_ALG with EPERM.
+  - The agent checks the program's digest and shape, and refuses a job without one.
+  - It installs the filter in `demote()` after `setuid`, as the last step before exec:
+    `PR_SET_NO_NEW_PRIVS`, then `PR_SET_SECCOMP`.
+  - A failed install is `spawn-failed`, never an unfiltered run.
+  - Right after exec, the agent reads `/proc/<tool pid>/status` and reports `Seccomp`, `Seccomp_filters` and `NoNewPrivs`.
+  - The agent itself stays unfiltered, because it needs AF_VSOCK for the relay.
+- **Host gate (`src/runner/vm/firecracker.ts`).** The run fails if:
+  - the result carries no `toolSeccomp`;
+  - its digest is not the one sent;
+  - or the tool process was not observed with `Seccomp: 2`, `NoNewPrivs: 1` and at least one filter.
+
+  What the guest observed is recorded in `facts.vm.toolSeccomp`.
+- **Tests.**
+  - The real agent code installs the filter on the CI host kernel, and the tool gets EPERM for AF_VSOCK/AF_ALG
+    while AF_INET/AF_UNIX work. A mutation that skips `install()` fails this test.
+  - Agent refusals: no filter, wrong digest, not whole cBPF.
+  - Stand-in VMM: result with no filter, another digest, or unfiltered is rejected.
+  - KVM: the hostile tool with and without egress must see EPERM for AF_VSOCK/AF_ALG and `Seccomp: 2`.
+- **Guest re-pin.** The agent digest is in `guest/IMAGE.json`. The rootfs digest is learned from the reproducible CI build;
+  see PR #42 for the run.
+
 ## 2026-12-18 — Risk T-15 recorded: Firecracker guest tool user has no seccomp filter (follow-up to #39)
 
 - **Why.** Reviewer condition on the #39 approval (`d479ca08`, merged as main `6ad4b09e`): record the guest gap
