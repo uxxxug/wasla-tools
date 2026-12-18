@@ -229,6 +229,22 @@ export interface OrchestratorDeps {
    * verified run there, whatever it reports as output.
    */
   requireEnforcement?: { production?: boolean };
+  /**
+   * Upper bounds on what is kept in memory (defaults `DEFAULT_LIMITS`). At the
+   * bound the oldest plan not used by a running run, and the oldest ended run,
+   * is forgotten (its evidence and audit entries stay); if everything is in
+   * use the new plan or run is refused with `PLAN_LIMIT` / `RUN_LIMIT`.
+   */
+  limits?: { plans?: number; runs?: number };
+}
+
+/** In-memory bounds of an orchestrator when `OrchestratorDeps.limits` does not set them. */
+export const DEFAULT_LIMITS = { plans: 10_000, runs: 10_000 } as const;
+
+function limitOf(given: number | undefined, fallback: number, name: string): number {
+  const value = given ?? fallback;
+  if (!Number.isInteger(value) || value < 1) throw new Error(`limits.${name} must be a positive integer`);
+  return value;
 }
 
 export interface RunContext {
@@ -254,8 +270,48 @@ export class Orchestrator {
   private readonly plans = new Map<string, ExecutionPlan>();
   private readonly runs = new Map<string, RunRecord>();
   private readonly active = new Map<string, AbortController>();
+  private readonly maxPlans: number;
+  private readonly maxRuns: number;
 
-  constructor(private readonly deps: OrchestratorDeps) {}
+  constructor(private readonly deps: OrchestratorDeps) {
+    this.maxPlans = limitOf(deps.limits?.plans, DEFAULT_LIMITS.plans, 'plans');
+    this.maxRuns = limitOf(deps.limits?.runs, DEFAULT_LIMITS.runs, 'runs');
+  }
+
+  /** Makes room for one more plan, or throws `PLAN_LIMIT` when every kept plan has a running run. */
+  private reservePlan(): void {
+    if (this.plans.size < this.maxPlans) return;
+    const busy = new Set([...this.active.keys()].map((id) => this.runs.get(id)?.planId));
+    for (const id of this.plans.keys()) {
+      if (busy.has(id)) continue;
+      this.plans.delete(id);
+      this.inputs.delete(id);
+      this.inputDigests.delete(id);
+      if (this.plans.size < this.maxPlans) return;
+    }
+    throw Object.assign(new Error(`${this.plans.size} plans are kept and every one has a running run; refusing a new plan`), { code: 'PLAN_LIMIT' });
+  }
+
+  /**
+   * Throws `RUN_LIMIT` if a run could not be started now because every kept
+   * run is still running. Lets a caller refuse before it writes anything.
+   */
+  assertRunCapacity(): void {
+    if (this.runs.size >= this.maxRuns && this.active.size >= this.maxRuns) {
+      throw Object.assign(new Error(`${this.active.size} runs are running; refusing a new run`), { code: 'RUN_LIMIT' });
+    }
+  }
+
+  /** Makes room for one more run by forgetting the oldest ended ones. */
+  private reserveRun(): void {
+    this.assertRunCapacity();
+    if (this.runs.size < this.maxRuns) return;
+    for (const id of this.runs.keys()) {
+      if (this.active.has(id)) continue;
+      this.runs.delete(id);
+      if (this.runs.size < this.maxRuns) return;
+    }
+  }
 
   plan(task: TaskSpec): ExecutionPlan {
     const plan: ExecutionPlan = {
@@ -309,6 +365,7 @@ export class Orchestrator {
     const inputs = task.steps.map((step, index) => (step.input === undefined ? undefined : jsonCopy(step.input, `steps[${index}].input`)));
     deepFreeze(inputs);
     deepFreeze(plan);
+    this.reservePlan();
     this.plans.set(plan.id, plan);
     this.inputs.set(plan.id, inputs);
     this.inputDigests.set(plan.id, inputsDigestOf(this.normalized(inputs)));
@@ -347,6 +404,7 @@ export class Orchestrator {
     if (given !== plan && canonical(given) !== canonical(plan)) {
       throw Object.assign(new Error(`plan ${given.id} differs from the plan that was made; refusing to run it`), { code: 'PLAN_TAMPERED' });
     }
+    this.reserveRun();
     const record: RunRecord = {
       id: `run-${randomUUID()}`,
       planId: plan.id,

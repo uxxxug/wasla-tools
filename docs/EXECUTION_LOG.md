@@ -20,6 +20,241 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
   65532:65532, `NODE_ENV=production`, `/app` = `dist,package.json`, `EACCES` when writing its own code,
   and refusal to start without the token and without Core. No registry login, no push. Making
   it a required check is a ruleset change for the owner.
+- 2026-12-18: branch updated by merging main `6ad4b09e` (after #39). This entry stays on top because the PR lands after the entries below. No change to the image. The refusal step now asserts the evidence-store refusal that main checks first (`WASLA_EVIDENCE_STATE_DIR is not set`), then the Core refusal with `WASLA_EVIDENCE_STORE=off`.
+
+## 2026-12-18 — seccomp v4: socket families filtered like Docker; the stated exception is withdrawn
+
+- **Review (round 12, #39).** The exception in v3 ("`socket`/`socketpair` allowed for every family; the empty network
+  namespace is the layer") was wrong for the two families that matter:
+  - AF_ALG (38) is the kernel crypto API, not a network family. Docker blocks it against CVE-2026-31431.
+  - AF_VSOCK (40) was not confined by network namespaces before Linux 7.0.
+
+  The v3 test even asserted that AF_VSOCK was allowed.
+- **Fix (`wasla-tools-default/v4`).**
+  - `socket` is allowed only for families below 3 or in `SOCKET_FAMILIES_ALLOWED`, which is Docker's list at moby `9ee3204f`.
+  - `socketpair` is allowed only for AF_UNIX (1) and AF_TIPC (30).
+  - Anything else gets EPERM.
+  - There is no remaining exception to Docker's capability-less profile on x86_64.
+- **Tests.**
+  - cBPF: every family 0..64 against the list; AF_ALG and AF_VSOCK refused; `socketpair` both ways; later rules intact (11 cBPF tests).
+  - Kernel: python3 inside the real sandbox gets EPERM for AF_ALG and AF_VSOCK, while AF_UNIX and AF_INET still work. This is measured by CI.
+- **Out of scope here, open:** the Firecracker guest. This profile is loaded only by the bwrap sandbox
+  (`src/runner/sandbox.ts:132`). Inside the guest, the tool runs as an unprivileged user under `guest/rootfs/agent.py`,
+  which loads no seccomp filter of its own. The KVM test's hostile tool (`tests/fixtures/vm/hostile.py:50-51`) tries
+  `AF_VSOCK` to CID 2 on ports 1080 and 22, but in a run without egress, where no vsock device exists.
+  - HYPOTHESIS (reviewer): with egress on, the tool can reach the host proxy on vsock 2:1080 directly,
+    bypassing the guest relay. It would still face the same allowlist proxy. UNVERIFIED.
+  - Next step, in a separate PR: run the hostile tool with egress on and record the result. If it can reach the
+    proxy, the agent applies a filter (or drops AF_VSOCK) for the tool user.
+
+## 2026-12-18 — seccomp v3: the Docker comparison is measured, and its one exception is stated
+
+- **Review (round 11, #39).** The claim "every denial of Docker's default profile that exists on x86_64 is
+  here" was false. The entry below even listed `personality` and the NUMA calls as not done, which
+  contradicts that line. The claim is withdrawn.
+- **Measured.** I compared moby/profiles `seccomp/default.json` @ `9ee3204f`, an allow-list, with linux
+  `syscall_64.tbl`, taking the x86_64 names up to 467. Rules gated on capabilities or arguments don't count,
+  because the sandbox runs `--cap-drop ALL`. 77 names are not allowed by Docker, and 19 of them were allowed
+  here:
+  - `get_mempolicy`, `mbind`, `set_mempolicy`, `set_mempolicy_home_node` (`CAP_SYS_NICE` in Docker);
+  - `lsm_get_self_attr`, `lsm_set_self_attr`, `lsm_list_modules` (`CAP_SYS_ADMIN`);
+  - `getpmsg`, `putpmsg`, `afs_syscall`, `tuxcall`, `security`, `vserver` (not implemented by Linux);
+  - `uprobe` (336). It was added in a hole inside the reviewed range, so the closed tail above 467 didn't catch it;
+  - `personality` (argument-filtered in Docker);
+  - `clone` and `clone3`, already handled by their own rules;
+  - `socket` and `socketpair` (address families filtered in Docker).
+- **Fix (`wasla-tools-default/v3`; the digest in the evidence changes).**
+  - The 14 names go into the table with EPERM.
+  - `personality` is allowed only for Docker's five values (`PERSONALITY_ALLOWED`), and gets EPERM otherwise.
+  - The unassigned block 337..423 gets ENOSYS.
+  - **Stated exception, not replicated:** `socket` and `socketpair` are allowed for every family. The
+    empty network namespace is the layer for that. This is written in the code header, in `docs/TOOL_PLANE.md`, and in a test that
+    asserts AF_VSOCK is allowed, so the exception is visible rather than silent.
+- **Tests** (`tests/runner-hardening.test.ts`, 8 → 10 cBPF tests):
+  - the measured Docker list, embedded with its commit;
+  - the five `personality` values against four refused values;
+  - the 337..423 block and its neighbours.
+
+  The 10 pass locally (`vitest -t "seccomp profile"`, node 20). The real sandbox runs node inside bwrap and is
+  measured by this PR's CI. **Impact on interpreters** (does anything call the NUMA or `personality`
+  values used by node or python?) is measured there, and is UNVERIFIED until it passes.
+
+## 2026-12-16 — seccomp: closed tail for unreviewed syscalls, deny-list gaps filled
+
+- Assessment of `main` f3ca8d6 (`src/runner/seccomp.ts`): the profile is a deny-list ending in
+  "allow everything else". Two concrete gaps:
+  1. any syscall number above the table (a syscall added by a newer host kernel) was allowed
+     before anyone reviewed it;
+  2. cross-process and mount-API syscalls added after the table were missing: `pidfd_getfd`
+     (copy another process's fd), `process_madvise`, `migrate_pages` (siblings of the denied
+     `process_vm_*` / `move_pages`), `quotactl_fd` (sibling of the denied `quotactl`), and
+     `open_tree_attr`.
+- Decision: keep a deny-list for the reviewed range rather than a full allow-list. The runner
+  executes arbitrary interpreters whose syscall needs vary by libc/runtime version, so an
+  allow-list breaks at run time in ways CI cannot cover. Close the open-ended part instead.
+  Every x86_64 denial of Docker's default profile is in the table (asserted by a test).
+- Fix: numbers above `LAST_REVIEWED_X86_64` (467, `open_tree_attr`, Linux 6.15) ⇒ ENOSYS (libc
+  falls back), the five syscalls above ⇒ EPERM, profile renamed `wasla-tools-default/v2` (its
+  digest in execution evidence changes accordingly).
+- Not done (left allowed, documented): `personality` argument filtering and the NUMA policy
+  calls (`mbind`, `set_mempolicy`, `get_mempolicy`), which Docker gates on capabilities. They
+  only affect the caller's own process.
+- Tests: `tests/runner-hardening.test.ts` (+2): closed tail (468…0x3fffffff ⇒ ENOSYS, the
+  reviewed range unchanged) and the Docker/added denial list. Both fail on the previous profile.
+  The kernel integration tests (real bwrap, node inside the sandbox) pass with v2.
+
+## 2026-12-16 — Orchestrator plans and runs are bounded in memory
+
+- Audit of `main` f3ca8d6: `Orchestrator.plans`, `runs` and the plan inputs/digests
+  (`src/orchestrator.ts`) were `Map`s that only ever grew: every `POST /v1/plans` and every
+  run stayed for the life of the process. Only the per-client rate limit slowed a control-token
+  holder or a buggy client from exhausting memory.
+- Fix: `OrchestratorDeps.limits` (defaults `DEFAULT_LIMITS`: 10 000 plans, 10 000 runs). At the
+  bound the oldest plan without a running run, and the oldest ended run, is forgotten from
+  memory. Its evidence and audit entries are untouched. If every plan has a running run, or every
+  run is running, the new one is refused with `PLAN_LIMIT` / `RUN_LIMIT` (HTTP 503). The run route
+  checks capacity before its write-ahead `run.requested` entry, so a refusal leaves no
+  orphan entry. A forgotten plan's pending approval can no longer be consumed (`unknown plan`):
+  fail closed.
+- Tests: `tests/orchestrator-limits.test.ts` (5). All fail on the previous orchestrator.
+  Mutations caught: evicting a plan in use, and evicting a running run.
+
+## 2026-12-16 — Deployment posture is explicit; development is never the silent default
+
+- Audit of `main` f3ca8d6: the control plane (`src/server.ts` entry point and the
+  `createToolPlane` default), the runner (`src/runner/main.ts`) and the VM runner
+  (`src/runner/vm/main.ts`) inferred production only from `NODE_ENV=production`
+  (runners also `RUNNER_PRODUCTION=1`). A deployment that forgot the variable ran in the
+  development posture: no Core requirement, no cgroup/egress requirement, no attested
+  isolation. No error, no log line. Reproduced on the built `dist/`: `node dist/server.js`
+  with only `TOOL_PLANE_TOKEN` started listening.
+- Fix: `src/posture.ts`. `WASLA_TOOLS_ENV` is `production` or `development`. Unset with no
+  production signal, `development` contradicted by `NODE_ENV=production` /
+  `RUNNER_PRODUCTION=1`, or any other value ⇒ the entry point refuses to start. The legacy
+  signals alone still mean production (the stricter reading). The `createToolPlane` default
+  also honours `WASLA_TOOLS_ENV=production`.
+- Tests: `tests/posture.test.ts` (4) and a case in `tests/runner-main.test.ts`. Tests that call
+  the runner entry points without a posture now pass `WASLA_TOOLS_ENV=development` explicitly
+  (same posture as before, now stated). `scripts/posture-smoke.mjs` (CI, after build) runs 7
+  refusals on `dist/`; on the previous build 7/7 fail (the plane starts listening).
+- After merging main `616b87fd`, the smoke's production case failed in CI on #37. The
+  production entry point now builds the evidence store before the plane, so with nothing
+  configured the first refusal is `WASLA_EVIDENCE_STATE_DIR is not set`, not the missing Core
+  verifier. The smoke now has both cases: production with nothing set refuses on the evidence
+  store, and production with `WASLA_EVIDENCE_STORE=off` (this smoke in CI only) refuses on the
+  Core verifier. 8 refusals, 8/8 locally on the rebuilt `dist/`.
+
+## 2026-12-16 — Egress filter recognises every IPv6 spelling of a non-public address
+
+- Audit of `main`: `isNonPublicAddress` in `src/runner/egress.ts` unwrapped only the dotted
+  `::ffff:a.b.c.d` form and looked only at the first IPv6 group. `::ffff:7f00:1` (loopback in
+  hex), `::ffff:a9fe:a9fe` (metadata), `::127.0.0.1` (IPv4-compatible), `fec0::/10`,
+  `2002::/16` (6to4), `2001::/23` (Teredo/ORCHID), `64:ff9b:1::/48`, `100::/64` were treated as
+  public, so a hostile allowlisted name resolving to them would be dialled. Severity P3: the
+  allowlist is still required and the VM tier has its own egress boundary.
+- Fix: the address is expanded to eight groups (embedded dotted IPv4, `::`, zone id) and
+  checked against the IANA special-purpose ranges; mapped addresses re-check the embedded IPv4;
+  malformed input stays non-public (fail closed).
+- Tests: `tests/runner-hardening.test.ts` adds 18 non-public and 5 public cases; it fails on
+  the previous classifier.
+
+## 2026-12-16 — Transition actor is the authenticated Core principal
+
+- Audit of `main` f3ca8d6: `POST /v1/tools/:id/transition` took `actor` from the JSON body and
+  checked it against `OPERATORS`. Anyone with the control token could write
+  `"actor":"<an operator>"` and disable or remove a tool as that operator; the audit row then
+  named the impersonated operator. Reproduced: the new test's forged request returned 200 and
+  the tool was `removed`.
+- Fix (`src/server.ts`): with Core configured (mandatory in production) the route needs the
+  caller's Core session with `tools.approve`; the actor is its `principal_id`; a body `actor`
+  that differs is refused `403 ACTOR_MISMATCH` and audited. Without Core (development) the body
+  actor is still required as before. `OPERATORS` therefore lists principal ids.
+- Tests: `tests/transition-actor.test.ts` (2): no session ⇒ 401, impersonation ⇒ 403, no
+  `tools.approve` ⇒ 403, principal not in `OPERATORS` ⇒ 403, operator ⇒ 200 with history and
+  audit naming the principal. Both fail on the previous handler.
+
+## 2026-12-16 — Start-up recovery reads the whole audit tail
+
+- Audit of `main` 31e24cac: recovery in `src/server.ts` read the entries after the state mark
+  with `audit.list({ after: from, limit: 1000 })`, and `AuditLog.list` caps `limit` at 1000
+  (`src/audit.ts`). Refused decisions do not write `state.json`, so 1000 of them between the
+  mark and a kill-switch engage whose state write failed hid the engage: the plane restarted
+  with the kill switch **released** (fail open). The outbox de-duplication had the same cap
+  (from entry 0), so an outbox replay on a log longer than 1000 entries could append twice.
+- Fix: recovery pages through every entry after the mark (`entriesAfter`).
+- Tests: `tests/audit-durability.test.ts` — "an engage more than 1000 entries after the state
+  mark is still re-applied on restart". Fails on `main` (restarted released), passes with the
+  fix. The outbox de-duplication uses the same helper; no separate test.
+- Review update 2026-12-16 (main f3ca8d6): recovery now reads the tail with `AuditLog.since(after)`
+  (one slice, uncapped; `seq` is `index + 1` by the chain check) instead of a 1000-entry paging loop,
+  and checks the tail is contiguous `after+1 … length` (no gap/overlap; a mismatch stops start-up).
+  No cursor loop remains, so no infinite loop is possible. Tests added: outbox de-dup beyond entry
+  1000; `since` boundaries 0/1/999/1000/1001/2000/2001 (and negative/fractional `after`); engage
+  beyond entry 2500 plus a torn tail on the same restart, then a second restart recovers nothing;
+  100 000-entry tail found in bounded time (local ~7.6 s for the whole test incl. writing the log;
+  the earlier paging loop ~12.7 s). With `main`'s `src/server.ts` the four recovery tests fail.
+
+## 2026-12-16 — Evidence store wired into the plane (directive §9.5)
+
+- Change: `src/evidence-store/replicator.ts` and `server.ts` wiring: background
+  replication of the evidence ledger and the audit chain, anchor check against the
+  WORM copy, `GET /v1/evidence-store/health`, production requires the store unless
+  `WASLA_EVIDENCE_STORE=off`. Store fixes: torn journal tail set aside, failed append
+  rolled back, `audit()` survives a throwing read, single-flight `retryPending()`,
+  unique spool temp names.
+- Tests: `tests/evidence-replication.test.ts` (20) and one end-to-end test in
+  `tests/evidence-store-s3.test.ts`, run locally against Versity Gateway v1.12.0
+  (release binary, not the pinned image) — 14 passed. Production provider: Unverified.
+
+## 2026-12-16 — Evidence storage to two independent destinations (directive §12)
+
+- Change: new `src/evidence-store/` — one `EvidenceDestination` interface (no delete),
+  a WASLA-host filesystem adapter, an S3 Object Lock (WORM) adapter written against
+  the S3 API (SigV4, no SDK), and `DualEvidenceStore` that writes both in parallel and
+  reports each destination separately (`complete` only when both acknowledged).
+  Retention is configuration with no default (`EVIDENCE_STORAGE.md` §5).
+- Tests: `tests/evidence-store.test.ts` (42, always run) and
+  `tests/evidence-store-s3.test.ts` (13) against a real S3-compatible server with
+  Object Lock (Versity Gateway v1.12.0, pinned by digest, loopback, random credentials),
+  new CI job `evidence store (S3 Object Lock, local gateway)` with `WASLA_REQUIRE_S3=1`.
+- Not done: wiring into `server.ts`; provider bucket, writer credential, host user and
+  retention values are owner actions. MinIO was not obtainable here (Docker Hub and
+  quay.io pulls refused, dl.min.io answers 410), so the real-server tests use Versity
+  Gateway. New risks T-13, T-14.
+
+## 2026-12-16 — Production posture fails closed: durable state, dispatch preflight, pipeline-only machine evidence
+
+- Audit of `main` f3ca8d6 (`src/server.ts`):
+  - Production started without `STATE_DIR` (only Core verifier and tool-access were required):
+    audit log, ledger and kill switch in memory; a restart came up with the kill switch released.
+  - The runner's isolation was checked only after a tool ran (`src/orchestrator.ts` `enforcementGaps`
+    on the result). A production plane pointed at a non-production runner (e.g.
+    `RUNNER_ALLOW_UNISOLATED=1` without `NODE_ENV=production`) dispatched the tool to the host; the
+    run was then marked failed, but the tool's effects had happened.
+  - Machine evidence (`scan`, `install`, `healthcheck`, …) was accepted from the admin token as well
+    as the pipeline token (`role !== 'evidence' && role !== 'admin'`), so the token that promotes a
+    tool could also attest its scan. And the entry point never read `EVIDENCE_TOKEN` /
+    `EVIDENCE_ISSUERS`, which `docs/INGESTION_RUNBOOK.md` documents (the runbook path did not work;
+    fail closed). The runbook's healthcheck `curl` had no `authorization` header.
+- Fix: production refuses to start without `STATE_DIR` and without an executor that reports
+  capabilities; `preflightExecutor` asks the runner before each dispatch and refuses
+  (`refused before dispatch: …`) unless `production: true`, runner kill switch released, tier runs
+  with the required boundary (`productionDispatchGap`); capabilities also report a non-production
+  runner as non-executable. Machine evidence only with the pipeline token;
+  `evidencePipelineFromEnv` wires `EVIDENCE_TOKEN`/`EVIDENCE_ISSUERS` (both or neither; token not
+  equal to `TOOL_PLANE_TOKEN`/`RUNNER_TOKEN`); `evidenceToken === adminToken` refused.
+- Tests: `tests/production-fail-closed.test.ts` (12) and `tests/server.test.ts` (admin token
+  refused for every machine kind). Mutations: removing the preflight fails 4 tests; removing the
+  `STATE_DIR` check fails 1; re-allowing the admin token fails 2; dropping the posture check fails 1.
+  Existing tests changed for the new requirement (not weakened): two production fixtures in
+  `tests/control-plane.test.ts` now pass a `stateDir` and mark the fake runner `production: true`;
+  the unnamed-issuer test in `tests/server.test.ts` posts with the pipeline token (it tests the
+  issuer check, which the admin token no longer reaches).
+- 2026-12-17, merged with `main` c34d5c7 (#33, evidence store): production now needs both `STATE_DIR` (this
+  change) and the evidence store or `WASLA_EVIDENCE_STORE=off` (#33). `createToolPlane` keeps both checks, STATE_DIR
+  first. Tests that start production with a state dir also opt out of the evidence store, and
+  `tests/evidence-replication.test.ts` passes a state dir and a capability-reporting executor so it still reaches the
+  evidence-store refusal it asserts.
 
 ## 2026-12-16 — Risk register ids are unique and gated
 
@@ -35,6 +270,7 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
 - Review 2026-12-16 (main beb703cc): the gate only looked at rows starting with `T-`, so a
   row with any other id (`X-9`, empty) was skipped instead of refused. Every table body row
   is now checked; test case added (fails with the earlier gate).
+
 ## 2026-12-16 — Malformed request target no longer kills the plane or the runner
 
 - Audit of `main` 31e24cac: `src/server.ts` built `new URL(req.url ?? '/', 'http://localhost')`

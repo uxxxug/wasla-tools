@@ -11,7 +11,7 @@
  * | `RUNNER_PORT` / `RUNNER_HOST` | listen address; default `127.0.0.1:9100` |
  * | `RUNNER_SECRET_<NAME>` | secret value injected only into tools whose profile names `<NAME>` |
  * | `RUNNER_ALLOW_UNISOLATED=1` | development only: fall back to the unsandboxed local runner; refused when `NODE_ENV=production` |
- * | `NODE_ENV=production` or `RUNNER_PRODUCTION=1` | production posture (below) |
+ * | `WASLA_TOOLS_ENV` | `production` or `development`, required unless `NODE_ENV=production`/`RUNNER_PRODUCTION=1` (then production); contradictions refused (`src/posture.ts`) |
  * | `RUNNER_CGROUP_PARENT` | delegated cgroup v2 directory for per-run cgroups; required in production |
  * | `RUNNER_IO_RBPS` / `RUNNER_IO_WBPS` / `RUNNER_IO_RIOPS` / `RUNNER_IO_WIOPS` | per-run cgroup `io.max` limits (bytes/s, IO/s); defaults 100 MiB/s, 50 MiB/s, 4000, 2000 |
  * | `RUNNER_REQUIRE_IO_LIMITS=1` | refuse to start unless the cgroup parent delegates the `io` controller (otherwise runs are degraded to no disk I/O limit, attested `io: false`) |
@@ -33,6 +33,7 @@ import { runnerClient } from './client.js';
 import { createLocalRunner, type RunnerCommand } from './local.js';
 import { createSandboxRunner, sandboxAvailable } from './sandbox.js';
 import { createTieredExecutor } from './tiered.js';
+import { postureFromEnv } from '../posture.js';
 
 function positiveInt(env: NodeJS.ProcessEnv, name: string): number | undefined {
   const raw = env[name];
@@ -53,7 +54,7 @@ export function runnerFromEnv(env: NodeJS.ProcessEnv = process.env) {
   for (const [key, value] of Object.entries(env)) {
     if (key.startsWith('RUNNER_SECRET_') && value !== undefined) secrets[key.slice('RUNNER_SECRET_'.length)] = value;
   }
-  const production = env.NODE_ENV === 'production' || env.RUNNER_PRODUCTION === '1';
+  const production = postureFromEnv(env) === 'production';
   if (production && env.RUNNER_ALLOW_UNISOLATED === '1') {
     throw new Error('RUNNER_ALLOW_UNISOLATED is refused in production');
   }
