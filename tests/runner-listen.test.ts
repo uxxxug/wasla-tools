@@ -27,7 +27,8 @@ describe('runnerListenAddress', () => {
 
   for (const host of LOOPBACK) {
     it(`production accepts loopback RUNNER_HOST=${host}`, () => {
-      expect(runnerListenAddress({ RUNNER_HOST: host }, 9100, true).host).toBe(host);
+      // Brackets are URL syntax, not part of the address server.listen() takes.
+      expect(runnerListenAddress({ RUNNER_HOST: host }, 9100, true).host).toBe(host.replace(/^\[|\]$/g, ''));
     });
   }
 

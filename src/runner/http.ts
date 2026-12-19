@@ -25,6 +25,29 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { IsolationProfile, ToolManifest, ToolRecord } from '../contracts.js';
 import type { Executor, RunnerCapabilities } from '../orchestrator.js';
+import { isLoopbackHost } from './client.js';
+
+/**
+ * Listen address of a runner entry point (`RUNNER_HOST`, `RUNNER_PORT`).
+ *
+ * The runner serves plain HTTP and takes a bearer token on every call. The
+ * default is 127.0.0.1. In production a non-loopback host is refused: the
+ * token would arrive in clear text from another machine, and since #43 the
+ * production client refuses such a URL anyway. A cross-host runner puts a TLS
+ * terminator on its own host in front of a loopback bind. Development may
+ * bind anything (unchanged). A port outside 0..65535 is refused.
+ */
+export function runnerListenAddress(env: NodeJS.ProcessEnv, defaultPort: number, production: boolean): { host: string; port: number } {
+  const raw = env.RUNNER_HOST ?? '127.0.0.1';
+  if (production && !isLoopbackHost(raw)) {
+    throw new Error(`production: RUNNER_HOST ${raw || '(empty)'} is not loopback: the runner serves plain HTTP, so its bearer token would cross the network in clear text; bind loopback behind a TLS terminator on this host`);
+  }
+  const host = raw.replace(/^\[|\]$/g, '');
+  const portRaw = env.RUNNER_PORT ?? String(defaultPort);
+  const port = /^\d{1,5}$/.test(portRaw) ? Number(portRaw) : NaN;
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`RUNNER_PORT must be an integer in 0..65535, got ${JSON.stringify(portRaw)}`);
+  return { host, port };
+}
 
 export interface RunnerServerOptions {
   token: string;
