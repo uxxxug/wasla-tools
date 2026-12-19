@@ -31,7 +31,7 @@ jobs:
           fetch-depth: 1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "26.15.0"
           cache: npm
       - name: Install the sandbox prerequisites (bubblewrap)
         # The sandbox runner tests must run, not skip: WASLA_REQUIRE_SANDBOX=1
@@ -133,7 +133,7 @@ jobs:
           fetch-depth: 1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "26.15.0"
           cache: npm
       - name: Install from the lockfile
         run: npm ci
@@ -173,6 +173,15 @@ jobs:
           test "$(docker run --rm --network none --read-only "$img" -e 'process.stdout.write(String(process.getuid())+":"+String(process.getgid()))')" = "65532:65532"
           test "$(docker run --rm --network none --read-only "$img" -e 'process.stdout.write(require("fs").readdirSync("/app").sort().join(","))')" = "dist,package.json"
           docker run --rm --network none "$img" -e 'try { require("fs").writeFileSync("/app/dist/server.js", "x"); process.exit(1) } catch (e) { if (e.code !== "EACCES") throw e }'
+      - name: The image runs the Node major CI tests on
+        # The static gate ties the Dockerfile's Node major to every CI
+        # node-version; this checks the runtime the image actually ships.
+        run: |
+          set -euo pipefail
+          want=$(grep -m1 -oP 'node-version: "\K[0-9]+' .github/workflows/ci.yml)
+          got=$(docker run --rm --network none --read-only wasla-tools-plane:ci --version)
+          echo "CI Node major: $want; image Node: $got"
+          case "$got" in "v$want."*) ;; *) echo "image Node $got is not the CI major $want"; exit 1 ;; esac
       - name: Refuses to start without its token, and without Core
         run: |
           # GitHub runs steps with bash -e; a refusal is the expected outcome here.
@@ -207,7 +216,7 @@ jobs:
           fetch-depth: 1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "26.15.0"
           cache: npm
       - name: KVM device is present and usable by the runner user
         run: |
@@ -338,7 +347,7 @@ jobs:
           fetch-depth: 1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "26.15.0"
           cache: npm
       - name: Install from the lockfile
         run: npm ci

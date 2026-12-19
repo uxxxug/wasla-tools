@@ -92,7 +92,7 @@ sandbox.
 Prototype (395 tests including the environment-gated real-KVM ones, typecheck + build clean). Not deployed, no real scan
 performed. The bubblewrap runner enforces namespaces, a custom seccomp profile,
 per-run cgroup v2 limits and an egress allowlist proxy, all exercised in CI on
-ubuntu-24.04 (Node 22, plus a separate Node 26.15.0 job) and a production-mode smoke of the built runner.
+ubuntu-24.04 (Node 26.15.0 in every job) and a production-mode smoke of the built runner.
 `critical` tools run only in Firecracker microVMs on KVM: one fresh VM per execution from a digest-pinned,
 reproducibly built guest, destroyed afterwards, with a host-checked attestation (distinct guest kernel boot,
 pinned digests, VMM seccomp, cgroup limits). The CI job `vm isolation (KVM, Firecracker microVM)` proves this
@@ -165,16 +165,20 @@ commit, and `tests/contract-parity.test.ts` holds the validator to it.
   explicitly, as TypeScript 7 requires (TS5011). The `dist/` layout is
   unchanged (36 files), and the emitted JavaScript is byte-identical to
   TypeScript 5.7.
-- vitest 5 (`^5.1.2`) needs Node `^22.12 || ^24 || >=26` for development. CI
-  runs Node 22. The runtime `engines` field (`>=20`) describes
-  `node dist/server.js`, not the dev tooling.
-- `@types/node` stays on the 22 line to match the CI runtime. Dependabot
-  ignores its majors until `node-version` in `ci.yml` moves (2026-12-10).
+- Node 26 is the CI and runtime target. Every CI job runs Node 26.15.0, the
+  control-plane image ships Node 26, and `engines` is `>=26`: nothing older
+  is tested. `scripts/check-dockerfile.mjs` refuses an image whose Node major
+  differs from any `node-version` in `ci.yml`; the `container image` job
+  checks the major of the Node the built image actually runs (2026-12-19).
+- vitest 5 (`^5.1.2`) needs Node `^22.12 || ^24 || >=26` for development.
+- `@types/node` is on the 26 line, the CI runtime. Dependabot ignores its
+  majors until `node-version` in `ci.yml` moves.
 
 ## Container image
 
-`Dockerfile` builds the **control plane** only. The build stage is `node:22-bookworm-slim` and the runtime is
-`gcr.io/distroless/nodejs22-debian12:nonroot`, both pinned by digest. The runtime has no shell and no
+`Dockerfile` builds the **control plane** only. The build stage is `node:26.15.0-trixie-slim` and the runtime is
+`gcr.io/distroless/nodejs26-debian13:nonroot`, both pinned by digest (Node 26, the CI major; distroless
+publishes Node 26 only on Debian 13). The runtime has no shell and no
 package manager, and runs as uid/gid 65532. It holds only `dist/` and `package.json` (there are no runtime
 dependencies), owned by root so the process cannot change its own code. `NODE_ENV=production` is set, so the
 image refuses to start without `TOOL_PLANE_TOKEN`, `CORE_URL` and the Core tool-permission check. Mount

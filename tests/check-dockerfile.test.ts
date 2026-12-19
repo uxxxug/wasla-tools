@@ -15,11 +15,14 @@ const SCRIPT = join(root, 'scripts', 'check-dockerfile.mjs');
 const dockerfile = readFileSync(join(root, 'Dockerfile'), 'utf8');
 const ignore = readFileSync(join(root, '.dockerignore'), 'utf8');
 
-function gate(file: string, dockerignore = ignore) {
+const workflow = readFileSync(join(root, '.github', 'workflows', 'ci.yml'), 'utf8');
+
+function gate(file: string, dockerignore = ignore, ci = workflow) {
   const dir = mkdtempSync(join(tmpdir(), 'dockerfile-'));
   writeFileSync(join(dir, 'Dockerfile'), file);
   writeFileSync(join(dir, '.dockerignore'), dockerignore);
-  return spawnSync(process.execPath, [SCRIPT, join(dir, 'Dockerfile'), join(dir, '.dockerignore')], { encoding: 'utf8' });
+  writeFileSync(join(dir, 'ci.yml'), ci);
+  return spawnSync(process.execPath, [SCRIPT, join(dir, 'Dockerfile'), join(dir, '.dockerignore'), join(dir, 'ci.yml')], { encoding: 'utf8' });
 }
 
 describe('dockerfile gate', () => {
@@ -31,7 +34,10 @@ describe('dockerfile gate', () => {
   });
 
   const mutations: Array<[string, (f: string) => string, RegExp]> = [
-    ['unpinned base', (f) => f.replace(/node:22-bookworm-slim@sha256:[0-9a-f]{64}/, 'node:22-bookworm-slim'), /not pinned by digest/],
+    ['unpinned base', (f) => f.replace(/(node:[0-9.]+-trixie-slim)@sha256:[0-9a-f]{64}/, '$1'), /not pinned by digest/],
+    ['runtime on another Node major than the build', (f) => f.replace('distroless/nodejs26-debian13', 'distroless/nodejs22-debian12'), /different Node majors: 26, 22/],
+    ['image on another Node major than CI', (f) => f.replace(/node:26[0-9.]*-trixie-slim/, 'node:22-bookworm-slim').replace('distroless/nodejs26-debian13', 'distroless/nodejs22-debian12'), /CI runs Node 26\.15\.0 but the image ships Node 22/],
+    ['a base that is not a Node image', (f) => f.replace(/FROM node:[^\s]+ AS build/, 'FROM debian:13@sha256:' + '0'.repeat(64) + ' AS build'), /not a Node image/],
     ['root user', (f) => f.replace('USER 65532:65532', 'USER 0:0'), /non-zero uid/],
     ['named user', (f) => f.replace('USER 65532:65532', 'USER root'), /non-zero uid/],
     ['no user', (f) => f.replace('USER 65532:65532\n', ''), /no USER/],
@@ -54,6 +60,18 @@ describe('dockerfile gate', () => {
       expect(r.stderr).toMatch(message);
     });
   }
+
+  it('the repository image and every CI job use the same Node major (26, the platform target)', () => {
+    const r = spawnSync(process.execPath, [SCRIPT], { encoding: 'utf8' });
+    expect(r.stdout).toMatch(/Node 26 \(CI 26\.15\.0\)/);
+  });
+
+  it('refuses a CI job on another Node major than the image', () => {
+    const r = gate(dockerfile, ignore, workflow.replace('node-version: "26.15.0"', 'node-version: "22"'));
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/CI runs Node 22 but the image ships Node 26/);
+    expect(gate(dockerfile, ignore, 'jobs: {}\n').stderr).toMatch(/sets no node-version/);
+  });
 
   it('refuses a build context that is not deny-by-default or re-includes secrets', () => {
     expect(gate(dockerfile, 'node_modules\n').stderr).toMatch(/must start with "\*\*"/);
