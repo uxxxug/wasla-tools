@@ -14,7 +14,13 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
   `enforcement.seccomp` = `sha256:06c2f3dafafd3278fab741b76db58a8e602b4b57c5cc542a13351044d2c4d8e6`.
 - **Evidence level: CI.** The KVM host is a GitHub-hosted runner (T-2). No production KVM host exists (T-4, BLOCKED),
   so `critical` tools still fail closed in any deployment.
-- `RISK_REGISTER.md` T-15 → closed at CI level. No code change.
+- `RISK_REGISTER.md` T-15 → closed at CI level.
+- **Flake found and fixed in the same PR (test only).** The first CI run of this PR failed the KVM job in
+  `tests/runner-firecracker-results.test.ts` › "a process the VMM left behind outside its process group and session is
+  killed with the run cgroup" ([run 50475354162](https://github.com/waslah-app/tools/actions/runs/50475354162)):
+  `process.kill(pid, 0)` did not throw. `cgroup.kill` had killed the escapee, but it was still a zombie waiting for
+  init to reap it, and `kill(pid, 0)` succeeds on a zombie. The test now waits up to 2 s for `ESRCH` or state `Z` in
+  `/proc/<pid>/stat`. A process still running after 2 s fails as before. Production code is unchanged.
 
 ## 2026-12-18 — T-15: the tool user inside the Firecracker guest gets the sandbox seccomp filter (PR #42)
 
