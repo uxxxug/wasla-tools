@@ -19,6 +19,23 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
   thrown control call. It is never a success.
 - **Tests.** `tests/runner-client-redirect.test.ts` (16): 301/302/307/308 × 4 calls; the redirect target must receive
   nothing. Existing client tests (`runner-control`, `runner-url-transport`, `runner-tiered`, `e2e`) are unchanged and green.
+## 2026-12-19 — Node 26 everywhere: image, every CI job, types and engines; the gate refuses a mismatch
+
+- **Finding (FACT, main `71adbab`).** Node 26 is the platform CI/runtime target, but the control-plane image
+  shipped Node 22 (`node:22-bookworm-slim` build, `distroless/nodejs22-debian12` runtime) and four CI jobs
+  (`typecheck, tests, doc gate`, both VM jobs, the S3 job) ran Node 22; only the separate `node26` job ran 26.15.0.
+  The image therefore ran a Node major that the required checks did not test on. `engines` said `>=20` (never tested)
+  and `@types/node` was on the 22 line.
+- **Fix.**
+  - `Dockerfile`: `node:26.15.0-trixie-slim@sha256:d1bc497d…` build, `gcr.io/distroless/nodejs26-debian13:nonroot@sha256:1999add5…`
+    runtime (digests read from the registries on 2026-12-19; distroless publishes Node 26 only on Debian 13, so the
+    build stage moves to trixie too).
+  - `ci.yml`: every `setup-node` uses `26.15.0`. Job names are unchanged (required checks keep their names).
+    New step in `container image`: the built image's `node --version` must have the CI major.
+  - `scripts/check-dockerfile.mjs`: every stage must be a Node image with its major in the name, all stages share
+    one major, and every `node-version` in `ci.yml` has that major. Mismatch fails the required job
+    (`tests/check-dockerfile.test.ts`, mutation cases for each refusal).
+  - `@types/node` `^26.6.12` (Dependabot policy: raise with `node-version`), `engines.node` `>=26`.
 ## 2026-12-19 — production runners bind loopback only (server side of #43)
 
 - **Finding (FACT, main `71adbab`).** #43 made the production *client* refuse an `http://` runner URL to a

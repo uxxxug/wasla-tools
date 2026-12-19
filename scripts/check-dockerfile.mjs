@@ -3,7 +3,12 @@
 // tests/check-dockerfile.test.ts, so a change that weakens the image fails
 // in the same commit even where no Docker daemon is available.
 //
-// Usage: node scripts/check-dockerfile.mjs [Dockerfile] [.dockerignore]
+// It also holds the image to the Node major CI tests on: every `node-version`
+// in the CI workflow must have the same major as every Node base image (the
+// build stage `node:<major>-…` and the distroless `nodejs<major>-…` runtime),
+// so the image never ships a Node release CI did not run.
+//
+// Usage: node scripts/check-dockerfile.mjs [Dockerfile] [.dockerignore] [ci workflow]
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const dockerfilePath = process.argv[2] ?? join(root, 'Dockerfile');
 const ignorePath = process.argv[3] ?? join(root, '.dockerignore');
+const workflowPath = process.argv[4] ?? join(root, '.github', 'workflows', 'ci.yml');
 
 /** Logical instructions: comments dropped, `\` continuations joined. */
 function instructions(text) {
@@ -36,6 +42,30 @@ if (froms.length === 0) failures.push('no FROM instruction');
 for (const [from] of froms) {
   const image = from.args.split(/\s+/)[0];
   if (!/@sha256:[0-9a-f]{64}$/.test(image)) failures.push(`base image not pinned by digest: ${image}`);
+}
+// Node major: one for every stage, and the same one CI runs.
+const imageMajors = new Set();
+for (const [from] of froms) {
+  const image = from.args.split(/\s+/)[0];
+  const m = /^(?:docker\.io\/)?(?:library\/)?node:(\d+)[.\-@]/.exec(image) ?? /\/distroless\/nodejs(\d+)-/.exec(image);
+  if (!m) failures.push(`base image is not a Node image with a major version in its name: ${image}`);
+  else imageMajors.add(Number(m[1]));
+}
+if (imageMajors.size > 1) failures.push(`stages use different Node majors: ${[...imageMajors].join(', ')}`);
+let workflow = '';
+try {
+  workflow = readFileSync(workflowPath, 'utf8');
+} catch {
+  failures.push(`missing ${workflowPath}`);
+}
+const ciVersions = [...workflow.matchAll(/^\s*node-version:\s*["']?([^"'\s#]+)["']?/gm)].map((m) => m[1]);
+if (workflow && ciVersions.length === 0) failures.push(`${workflowPath} sets no node-version`);
+for (const version of ciVersions) {
+  const major = /^v?(\d+)(\.|$)/.exec(version);
+  if (!major) failures.push(`CI node-version must name a major: ${version}`);
+  else if (imageMajors.size === 1 && !imageMajors.has(Number(major[1]))) {
+    failures.push(`CI runs Node ${version} but the image ships Node ${[...imageMajors][0]}: the image must use the Node major CI tests`);
+  }
 }
 const finalStart = froms.length ? froms[froms.length - 1][1] : 0;
 const final = all.slice(finalStart);
@@ -80,4 +110,4 @@ if (failures.length) {
   for (const f of failures) console.error(`dockerfile gate: ${f}`);
   process.exit(1);
 }
-console.log(`dockerfile gate passed: ${froms.length} pinned stages, final USER ${users[users.length - 1].args.trim()}`);
+console.log(`dockerfile gate passed: ${froms.length} pinned stages, Node ${[...imageMajors][0]} (CI ${[...new Set(ciVersions)].join(', ')}), final USER ${users[users.length - 1].args.trim()}`);

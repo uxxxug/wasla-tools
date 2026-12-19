@@ -8,7 +8,10 @@
 # ARG/ENV, `npm ci` from the lockfile, final stage runs as a non-root uid.
 
 # Build stage: compile TypeScript with the locked dev dependencies.
-FROM node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS build
+# Node 26 everywhere: the same major every CI job runs (26.15.0); the gate
+# (scripts/check-dockerfile.mjs) refuses a mismatch. Both stages are Debian 13
+# (trixie): distroless publishes Node 26 only on debian13.
+FROM node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS build
 WORKDIR /src
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
@@ -16,10 +19,10 @@ COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
 RUN npm run build
 
-# Runtime stage: distroless Node 22, no shell, no package manager, uid 65532.
+# Runtime stage: distroless Node 26, no shell, no package manager, uid 65532.
 # The package has no runtime dependencies, so only dist/ and package.json
 # (ESM "type") are copied; no node_modules.
-FROM gcr.io/distroless/nodejs22-debian12:nonroot@sha256:13593b7570658e8477de39e2f4a1dd25db2f836d68a0ba771251572d23bb4f8e
+FROM gcr.io/distroless/nodejs26-debian13:nonroot@sha256:1999add58ac3e8267655ac284abb7a518edd4bc39c2d41fa77beb50844421661
 WORKDIR /app
 COPY --from=build --chown=0:0 /src/package.json ./package.json
 COPY --from=build --chown=0:0 /src/dist ./dist
