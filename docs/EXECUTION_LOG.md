@@ -16,6 +16,17 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
   through the real `append()` path (hash chain, write, rollback), just without one fsync each; their durability is
   not what these tests assert. The engage that follows runs with fsync on, and the tests now also assert that it
   was fsynced. No timeout raised, no assertion removed. `src/` is unchanged.
+## 2026-12-19 — Review governance: four code owners on every path (owner directive §6.1)
+
+- Measured before: `.github/CODEOWNERS` named only @xuuux-voox; ruleset already has `require_code_owner_review`,
+  1 approval, `require_last_push_approval`, `dismiss_stale_reviews_on_push`, thread resolution, strict checks,
+  no bypass actors. All four accounts are collaborators with `admin` (measured 2026-12-19).
+- Change: `.github/CODEOWNERS` = `* @skyosv10-art @reeveero-tech @uxxxug @xuuux-voox`; policy in
+  `docs/REVIEW_POLICY.md` (replaces the 2026-12-15 sole-reviewer policy). Rulesets unchanged.
+- Verify after merge: `GET /repos/waslah-app/tools/codeowners/errors` empty; a PR stays REVIEW_REQUIRED until
+  a code owner other than the author approves its current head.
+
+
 ## 2026-12-18 — T-15: the tool user inside the Firecracker guest gets the sandbox seccomp filter (PR #42)
 
 - **Measured first (FACT).** Commit `966d2684` changed the tests only. `hostile.py` now also tries `socket(AF_VSOCK)`
