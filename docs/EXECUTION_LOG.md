@@ -20,6 +20,25 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
     one major, and every `node-version` in `ci.yml` has that major. Mismatch fails the required job
     (`tests/check-dockerfile.test.ts`, mutation cases for each refusal).
   - `@types/node` `^26.6.12` (Dependabot policy: raise with `node-version`), `engines.node` `>=26`.
+## 2026-12-19 — Risk T-15 closed at CI level (evidence after PR #42 merged)
+
+- PR #42 merged as `7ba6f90301fd24f476995974bce0c24230aae063`.
+- The required job `vm isolation (KVM, Firecracker microVM)` passed on that merge commit,
+  [run 50350479171](https://github.com/waslah-app/tools/actions/runs/50350479171/job/155326137932).
+- It passed again on main `71adbab52a6373de6cfd51af5abb566f2a9a0694`,
+  [run 50411333192](https://github.com/waslah-app/tools/actions/runs/50411333192/job/155538246787). The log shows
+  "hostile tool with egress on: no direct vsock to the host proxy, no AF_ALG, and every other escape blocked" and
+  `enforcement.seccomp` = `sha256:06c2f3dafafd3278fab741b76db58a8e602b4b57c5cc542a13351044d2c4d8e6`.
+- **Evidence level: CI.** The KVM host is a GitHub-hosted runner (T-2). No production KVM host exists (T-4, BLOCKED),
+  so `critical` tools still fail closed in any deployment.
+- `RISK_REGISTER.md` T-15 → closed at CI level.
+- **Flake found and fixed in the same PR (test only).** The first CI run of this PR failed the KVM job in
+  `tests/runner-firecracker-results.test.ts` › "a process the VMM left behind outside its process group and session is
+  killed with the run cgroup" ([run 50475354162](https://github.com/waslah-app/tools/actions/runs/50475354162)):
+  `process.kill(pid, 0)` did not throw. `cgroup.kill` had killed the escapee, but it was still a zombie waiting for
+  init to reap it, and `kill(pid, 0)` succeeds on a zombie. The test now waits up to 2 s for `ESRCH` or state `Z` in
+  `/proc/<pid>/stat`. A process still running after 2 s fails as before. Production code is unchanged.
+  Review round 22 (LOW): only `ENOENT`/`ESRCH` on the `/proc` read count as gone; any other error fails the test.
 ## 2026-12-19 — audit-durability tests no longer fsync thousands of filler entries (flaky Node 26 timeout)
 
 - **Failure (FACT).** [Run 50461690402](https://github.com/waslah-app/tools/actions/runs/50461690402), attempt 1, job
