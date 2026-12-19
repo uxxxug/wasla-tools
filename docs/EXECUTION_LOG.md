@@ -19,6 +19,19 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
   (`0.0.0.0`, `::`, LAN, `::ffff:127.0.0.1`, `127.0.0.1.evil.example`, empty), port validation, and both entry
   points' refusal. Mutation: with the production check disabled, 12 tests fail. `scripts/posture-smoke.mjs` adds
   two built-entry refusals (runner, VM runner).
+## 2026-12-19 — audit-durability tests no longer fsync thousands of filler entries (flaky Node 26 timeout)
+
+- **Failure (FACT).** [Run 50461690402](https://github.com/waslah-app/tools/actions/runs/50461690402), attempt 1, job
+  `node 26.15.0 compatibility`: `tests/audit-durability.test.ts:367` ("an engage beyond entry 1000 is re-applied even
+  when the restart also sets aside a torn tail") hit the 5000 ms test timeout; the file took 16.9 s there and 8.3 s
+  in the Node 22 job of the same run. Attempt 2 passed.
+- **Root cause.** The test put 2500 filler entries after the state mark through `AuditLog.append()`, which opens,
+  writes, **fsyncs** and closes the file per entry. 2500 fsyncs on a shared CI disk can take longer than 5 s; the
+  run time depends on the disk, not on Node. The two sibling tests (1000 fillers each) have the same shape.
+- **Fix (tests only).** `faultyFs()` gets `skipFsync` (filler only) and an `fsyncs` counter. The filler still goes
+  through the real `append()` path (hash chain, write, rollback), just without one fsync each; their durability is
+  not what these tests assert. The engage that follows runs with fsync on, and the tests now also assert that it
+  was fsynced. No timeout raised, no assertion removed. `src/` is unchanged.
 ## 2026-12-19 — Review governance: four code owners on every path (owner directive §6.1)
 
 - Measured before: `.github/CODEOWNERS` named only @xuuux-voox; ruleset already has `require_code_owner_review`,
