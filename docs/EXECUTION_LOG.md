@@ -21,6 +21,7 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
   `process.kill(pid, 0)` did not throw. `cgroup.kill` had killed the escapee, but it was still a zombie waiting for
   init to reap it, and `kill(pid, 0)` succeeds on a zombie. The test now waits up to 2 s for `ESRCH` or state `Z` in
   `/proc/<pid>/stat`. A process still running after 2 s fails as before. Production code is unchanged.
+  Review round 22 (LOW): only `ENOENT`/`ESRCH` on the `/proc` read count as gone; any other error fails the test.
 ## 2026-12-19 — Review governance: four code owners on every path (owner directive §6.1)
 
 - Measured before: `.github/CODEOWNERS` named only @xuuux-voox; ruleset already has `require_code_owner_review`,

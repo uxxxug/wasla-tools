@@ -246,8 +246,12 @@ describe('host teardown with a run cgroup (stand-in VMM)', () => {
         // /proc/<pid>/stat: "pid (comm) S ..."; the state follows the last ')'.
         const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
         if (stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z') return true;
-      } catch {
-        return true; // gone between the two reads
+      } catch (e) {
+        // Only "the process is gone" counts as dead (it exited between the two reads). Any other read error
+        // (EACCES, EIO, ...) is not evidence of death and fails the test.
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT' || code === 'ESRCH') return true;
+        throw e;
       }
       if (Date.now() >= deadline) return false;
       await new Promise((r) => setTimeout(r, 20));
