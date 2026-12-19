@@ -19,7 +19,15 @@ import { ADMIN, alice, bob, carol, fakeRunner, highRisk, promote, servers, start
 
 function faultyFs() {
   /** `failAfter`: let that many more writes through, then fail the next with ENOSPC. */
-  const f = { write: null as null | 'enospc' | 'eio', fsync: false, truncate: false, failAfter: null as number | null };
+  /**
+   * `skipFsync`: filler entries only. Tests that need >1000 entries after the
+   * state mark append them through the real `append()` path (chain, write,
+   * rollback) but without one fsync each: thousands of fsyncs on a CI disk
+   * took longer than the 5 s test timeout (Node 26 job, run 50461690402).
+   * Their durability is not what those tests assert; the engage that follows
+   * runs with fsync on, and `fsyncs` counts that it did.
+   */
+  const f = { write: null as null | 'enospc' | 'eio', fsync: false, truncate: false, failAfter: null as number | null, skipFsync: false, fsyncs: 0 };
   const fs: Partial<AuditFs> = {
     writeSync: (fd, data) => {
       if (f.failAfter !== null) {
@@ -39,6 +47,8 @@ function faultyFs() {
     },
     fsyncSync: (fd) => {
       if (f.fsync) throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' });
+      if (f.skipFsync) return;
+      f.fsyncs += 1;
       nodeFs.fsyncSync(fd);
     },
     ftruncateSync: (fd, len) => {
@@ -320,15 +330,20 @@ describe('write-ahead audit over HTTP: no state change without a durable entry',
     // mark and an engage hid the engage and the plane restarted released.
     const dir = mkdtempSync(join(tmpdir(), 'plane-'));
     const snap = { fail: false };
-    const p = await planeWith(dir, null, snap);
+    const faults = faultyFs();
+    const p = await planeWith(dir, faults, snap);
     await p.call('/v1/kill-switch', { body: { engaged: false, reason: 'noop' }, as: bob }); // writes a first snapshot (the mark)
+    faults.f.skipFsync = true;
     for (let i = 0; i < 1000; i += 1) {
       p.plane.audit.append({ action: 'run.refused', outcome: 'refused', actor: { kind: 'admin-token' }, subject: `plan-${i}`, detail: { code: 'NO_SUCH_PLAN' } });
     }
+    faults.f.skipFsync = false;
+    const synced = faults.f.fsyncs;
     snap.fail = true;
     const r = await p.call('/v1/kill-switch', { body: { engaged: true, reason: 'stop now' } });
     expect(r.status).toBe(200);
     expect(r.body.durable).toBe(false);
+    expect(faults.f.fsyncs).toBeGreaterThan(synced); // the engage entry itself was fsynced
     await stop();
     snap.fail = false;
     const again = await planeWith(dir);
@@ -346,7 +361,10 @@ describe('write-ahead audit over HTTP: no state change without a durable entry',
     expect(existsSync(join(dir, 'state.json'))).toBe(true);
     await stop();
     const file = join(dir, 'audit.log');
-    const log = new AuditLog({ file });
+    // Filler appended without one fsync per entry (see faultyFs `skipFsync`).
+    const filler = faultyFs();
+    filler.f.skipFsync = true;
+    const log = new AuditLog({ file, fs: filler.fs });
     for (let i = 0; i < 1000; i += 1) {
       log.append({ action: 'run.refused', outcome: 'refused', actor: { kind: 'admin-token' }, subject: `plan-${i}`, detail: { code: 'NO_SUCH_PLAN' } });
     }
@@ -367,13 +385,18 @@ describe('write-ahead audit over HTTP: no state change without a durable entry',
   it('an engage beyond entry 1000 is re-applied even when the restart also sets aside a torn tail', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'plane-'));
     const snap = { fail: false };
-    const p = await planeWith(dir, null, snap);
+    const faults = faultyFs();
+    const p = await planeWith(dir, faults, snap);
     await p.call('/v1/kill-switch', { body: { engaged: false, reason: 'noop' }, as: bob });
+    faults.f.skipFsync = true;
     for (let i = 0; i < 2500; i += 1) {
       p.plane.audit.append({ action: 'run.refused', outcome: 'refused', actor: { kind: 'admin-token' }, subject: `plan-${i}`, detail: { code: 'NO_SUCH_PLAN' } });
     }
+    faults.f.skipFsync = false;
+    const synced = faults.f.fsyncs;
     snap.fail = true;
     expect((await p.call('/v1/kill-switch', { body: { engaged: true, reason: 'stop now' } })).status).toBe(200);
+    expect(faults.f.fsyncs).toBeGreaterThan(synced); // the engage entry itself was fsynced
     await stop();
     appendFileSync(join(dir, 'audit.log'), '{"seq":9999,"partial');
     snap.fail = false;
