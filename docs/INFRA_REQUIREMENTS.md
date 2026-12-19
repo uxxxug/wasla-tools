@@ -93,7 +93,17 @@ What is still external is a **production** KVM host.
 | Secrets | `critical` profiles carry no secrets (policy withholds them); the VM runner refuses any request with secrets | by design |
 | VMM jail | rootless: `bwrap` (`RUNNER_VM_BWRAP`, default `/usr/bin/bwrap`) gives the VMM new user/mount/PID/net/IPC/UTS/cgroup namespaces, no capabilities, an empty root with only the pinned assets (ro), the run's work dir and `/dev/kvm`; namespaces observed per run; needs unprivileged user namespaces (same host setting as §3) | implemented, required in production, tested on KVM |
 | Jailer | Firecracker's root `jailer` (chroot + dedicated uid on top of namespaces) needs a root helper; not used | residual risk (reduced by the rootless jail) — owner decision |
-| Hosting the VM runner | a host/VM with KVM running `node dist/runner/vm/main.js` on a private address (default `127.0.0.1:9200`), reachable only from the sandbox runner | not deployed |
+| Hosting the VM runner | a host/VM with KVM running `node dist/runner/vm/main.js`, bound to loopback (default `127.0.0.1:9200`; production refuses a non-loopback `RUNNER_HOST`, see below), reachable only from the sandbox runner | not deployed |
+
+Transport between runners (both serve plain HTTP with a bearer token):
+production binds both runners to loopback only (`RUNNER_HOST` outside
+127.0.0.0/8, `::1`, `localhost` is refused at start, `src/runner/http.ts`
+`runnerListenAddress`), and the production client refuses an `http://` runner
+URL that is not loopback (`runnerUrlTransportGap`, #43). A VM runner on
+another host is therefore reached as `https://…` through a TLS terminator on
+the VM runner host in front of the loopback bind. Plain HTTP over a "private
+network" is refused at both ends. Whether that link also needs mTLS (client
+certificates) is an **owner decision**, not taken here.
 
 Wiring: set `RUNNER_VM_URL` and `RUNNER_VM_TOKEN` on the sandbox runner
 (`src/runner/main.ts`). The tier router sends `critical` tools there and only
