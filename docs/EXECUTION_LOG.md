@@ -21,6 +21,16 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
   `process.kill(pid, 0)` did not throw. `cgroup.kill` had killed the escapee, but it was still a zombie waiting for
   init to reap it, and `kill(pid, 0)` succeeds on a zombie. The test now waits up to 2 s for `ESRCH` or state `Z` in
   `/proc/<pid>/stat`. A process still running after 2 s fails as before. Production code is unchanged.
+## 2026-12-19 — Review governance: four code owners on every path (owner directive §6.1)
+
+- Measured before: `.github/CODEOWNERS` named only @xuuux-voox; ruleset already has `require_code_owner_review`,
+  1 approval, `require_last_push_approval`, `dismiss_stale_reviews_on_push`, thread resolution, strict checks,
+  no bypass actors. All four accounts are collaborators with `admin` (measured 2026-12-19).
+- Change: `.github/CODEOWNERS` = `* @skyosv10-art @reeveero-tech @uxxxug @xuuux-voox`; policy in
+  `docs/REVIEW_POLICY.md` (replaces the 2026-12-15 sole-reviewer policy). Rulesets unchanged.
+- Verify after merge: `GET /repos/waslah-app/tools/codeowners/errors` empty; a PR stays REVIEW_REQUIRED until
+  a code owner other than the author approves its current head.
+
 
 ## 2026-12-18 — T-15: the tool user inside the Firecracker guest gets the sandbox seccomp filter (PR #42)
 
