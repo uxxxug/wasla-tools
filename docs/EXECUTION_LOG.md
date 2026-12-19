@@ -3,6 +3,19 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-19 — Risk T-15 closed at CI level (evidence after PR #42 merged)
+
+- PR #42 merged as `7ba6f90301fd24f476995974bce0c24230aae063`.
+- The required job `vm isolation (KVM, Firecracker microVM)` passed on that merge commit,
+  [run 50350479171](https://github.com/waslah-app/tools/actions/runs/50350479171/job/155326137932).
+- It passed again on main `71adbab52a6373de6cfd51af5abb566f2a9a0694`,
+  [run 50411333192](https://github.com/waslah-app/tools/actions/runs/50411333192/job/155538246787). The log shows
+  "hostile tool with egress on: no direct vsock to the host proxy, no AF_ALG, and every other escape blocked" and
+  `enforcement.seccomp` = `sha256:06c2f3dafafd3278fab741b76db58a8e602b4b57c5cc542a13351044d2c4d8e6`.
+- **Evidence level: CI.** The KVM host is a GitHub-hosted runner (T-2). No production KVM host exists (T-4, BLOCKED),
+  so `critical` tools still fail closed in any deployment.
+- `RISK_REGISTER.md` T-15 → closed at CI level. No code change.
+
 ## 2026-12-18 — T-15: the tool user inside the Firecracker guest gets the sandbox seccomp filter (PR #42)
 
 - **Measured first (FACT).** Commit `966d2684` changed the tests only. `hostile.py` now also tries `socket(AF_VSOCK)`
