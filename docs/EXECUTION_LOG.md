@@ -3,6 +3,19 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-19 — audit-durability tests no longer fsync thousands of filler entries (flaky Node 26 timeout)
+
+- **Failure (FACT).** [Run 50461690402](https://github.com/waslah-app/tools/actions/runs/50461690402), attempt 1, job
+  `node 26.15.0 compatibility`: `tests/audit-durability.test.ts:367` ("an engage beyond entry 1000 is re-applied even
+  when the restart also sets aside a torn tail") hit the 5000 ms test timeout; the file took 16.9 s there and 8.3 s
+  in the Node 22 job of the same run. Attempt 2 passed.
+- **Root cause.** The test put 2500 filler entries after the state mark through `AuditLog.append()`, which opens,
+  writes, **fsyncs** and closes the file per entry. 2500 fsyncs on a shared CI disk can take longer than 5 s; the
+  run time depends on the disk, not on Node. The two sibling tests (1000 fillers each) have the same shape.
+- **Fix (tests only).** `faultyFs()` gets `skipFsync` (filler only) and an `fsyncs` counter. The filler still goes
+  through the real `append()` path (hash chain, write, rollback), just without one fsync each; their durability is
+  not what these tests assert. The engage that follows runs with fsync on, and the tests now also assert that it
+  was fsynced. No timeout raised, no assertion removed. `src/` is unchanged.
 ## 2026-12-18 — T-15: the tool user inside the Firecracker guest gets the sandbox seccomp filter (PR #42)
 
 - **Measured first (FACT).** Commit `966d2684` changed the tests only. `hostile.py` now also tries `socket(AF_VSOCK)`
