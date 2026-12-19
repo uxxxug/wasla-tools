@@ -20,6 +20,22 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
     one major, and every `node-version` in `ci.yml` has that major. Mismatch fails the required job
     (`tests/check-dockerfile.test.ts`, mutation cases for each refusal).
   - `@types/node` `^26.6.12` (Dependabot policy: raise with `node-version`), `engines.node` `>=26`.
+## 2026-12-19 — production runners bind loopback only (server side of #43)
+
+- **Finding (FACT, main `71adbab`).** #43 made the production *client* refuse an `http://` runner URL to a
+  non-loopback host. The *servers* (`src/runner/main.ts`, `src/runner/vm/main.ts`) still bound whatever
+  `RUNNER_HOST` said in production (`0.0.0.0`, a LAN address), serving plain HTTP that takes
+  `Authorization: Bearer <RUNNER_TOKEN>`. `docs/INFRA_REQUIREMENTS.md` §4 also described the VM runner "on a private
+  address", which the #43 client already refuses over http. `RUNNER_PORT` was `Number(...)` without validation.
+- **Fix.** `runnerListenAddress(env, defaultPort, production)` in `src/runner/http.ts`, used by both entry points before
+  anything else is probed: default `127.0.0.1`. In production, a host outside 127.0.0.0/8, `::1` or `localhost` is
+  refused at start. `RUNNER_PORT` must be an integer in 0..65535. Development is unchanged. The loopback test is now
+  one function, `isLoopbackHost`, shared with `runnerUrlTransportGap`. Cross-host means https through a TLS
+  terminator in front of the loopback bind (§4). mTLS is still an owner decision.
+- **Tests.** `tests/runner-listen.test.ts` (22) was committed failing first. It covers the loopback/exposed table
+  (`0.0.0.0`, `::`, LAN, `::ffff:127.0.0.1`, `127.0.0.1.evil.example`, empty), port validation, and both entry
+  points' refusal. Mutation: with the production check disabled, 12 tests fail. `scripts/posture-smoke.mjs` adds
+  two built-entry refusals (runner, VM runner).
 ## 2026-12-19 — Risk T-15 closed at CI level (evidence after PR #42 merged)
 
 - PR #42 merged as `7ba6f90301fd24f476995974bce0c24230aae063`.

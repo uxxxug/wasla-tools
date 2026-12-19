@@ -25,6 +25,12 @@ export interface RunnerClientOptions {
  * accepted only to a loopback host (127.0.0.0/8, ::1, localhost), where the
  * token never leaves the machine; any other host needs https.
  */
+/** Loopback host names and literals: 127.0.0.0/8, `::1` (bracketed or not), `localhost`. Anything else is not. */
+export function isLoopbackHost(host: string): boolean {
+  const h = host.replace(/^\[|\]$/g, '').toLowerCase();
+  return h === 'localhost' || h === '::1' || /^127(\.\d{1,3}){3}$/.test(h);
+}
+
 export function runnerUrlTransportGap(url: string): string | null {
   let parsed: URL;
   try {
@@ -35,8 +41,7 @@ export function runnerUrlTransportGap(url: string): string | null {
   if (parsed.username || parsed.password) return 'must not embed credentials';
   if (parsed.protocol === 'https:') return null;
   if (parsed.protocol !== 'http:') return `must be http(s), got ${parsed.protocol}`;
-  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  if (host === 'localhost' || host === '::1' || /^127(\.\d{1,3}){3}$/.test(host)) return null;
+  if (isLoopbackHost(parsed.hostname)) return null;
   return `must be https unless the host is loopback (got http://${parsed.host}): the runner token would cross the network in clear text`;
 }
 
