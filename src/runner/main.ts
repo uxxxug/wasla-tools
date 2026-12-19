@@ -8,7 +8,7 @@
  * | --- | --- |
  * | `RUNNER_TOKEN` | bearer token (>= 16 chars); required |
  * | `RUNNER_COMMANDS_FILE` | JSON `{ "<tool id>": { "artifactPath", "interpreter"?, "interpreterDigest"?, "args"? } }`; required |
- * | `RUNNER_PORT` / `RUNNER_HOST` | listen address; default `127.0.0.1:9100` |
+ * | `RUNNER_PORT` / `RUNNER_HOST` | listen address; default `127.0.0.1:9100`; production refuses a non-loopback host (`runnerListenAddress`) |
  * | `RUNNER_SECRET_<NAME>` | secret value injected only into tools whose profile names `<NAME>` |
  * | `RUNNER_ALLOW_UNISOLATED=1` | development only: fall back to the unsandboxed local runner; refused when `NODE_ENV=production` |
  * | `WASLA_TOOLS_ENV` | `production` or `development`, required unless `NODE_ENV=production`/`RUNNER_PRODUCTION=1` (then production); contradictions refused (`src/posture.ts`) |
@@ -28,7 +28,7 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { createRunnerServer } from './http.js';
+import { createRunnerServer, runnerListenAddress } from './http.js';
 import { runnerClient, runnerUrlTransportGap } from './client.js';
 import { createLocalRunner, type RunnerCommand } from './local.js';
 import { createSandboxRunner, sandboxAvailable } from './sandbox.js';
@@ -55,6 +55,7 @@ export function runnerFromEnv(env: NodeJS.ProcessEnv = process.env) {
     if (key.startsWith('RUNNER_SECRET_') && value !== undefined) secrets[key.slice('RUNNER_SECRET_'.length)] = value;
   }
   const production = postureFromEnv(env) === 'production';
+  const listen = runnerListenAddress(env, 9100, production);
   if (production && env.RUNNER_ALLOW_UNISOLATED === '1') {
     throw new Error('RUNNER_ALLOW_UNISOLATED is refused in production');
   }
@@ -107,14 +108,13 @@ export function runnerFromEnv(env: NodeJS.ProcessEnv = process.env) {
     // a critical tool already running in a microVM is killed, not orphaned.
     ...(vm ? { onKillSwitch: (engaged: boolean, reason: string) => vm.killSwitch(engaged, reason) } : {}),
   });
-  return { server, mode, production, vm: Boolean(vm), ready };
+  return { server, mode, production, vm: Boolean(vm), ready, listen };
 }
 
 const isMain = process.argv[1]?.endsWith('runner/main.js') || process.argv[1]?.endsWith('runner/main.ts');
 if (isMain) {
-  const { server, mode, ready } = runnerFromEnv();
-  const port = Number(process.env.RUNNER_PORT ?? 9100);
-  const host = process.env.RUNNER_HOST ?? '127.0.0.1';
+  const { server, mode, ready, listen } = runnerFromEnv();
+  const { host, port } = listen;
   // Listen only once every configured command can run (fail closed).
   ready.then(
     () => {

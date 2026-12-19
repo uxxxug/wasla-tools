@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const plane = join(root, 'dist', 'server.js');
 const runner = join(root, 'dist', 'runner', 'main.js');
+const vmRunner = join(root, 'dist', 'runner', 'vm', 'main.js');
 const base = { PATH: process.env.PATH, TOOL_PLANE_TOKEN: 't'.repeat(32), PORT: '0', RUNNER_TOKEN: 'r'.repeat(32), RUNNER_COMMANDS_FILE: '/dev/null', RUNNER_PORT: '0' };
 
 const cases = [
@@ -24,6 +25,9 @@ const cases = [
   { entry: plane, env: { WASLA_TOOLS_ENV: 'production', WASLA_EVIDENCE_STORE: 'off' }, expect: /production requires a Core identity verifier/ },
   { entry: runner, env: { RUNNER_COMMANDS_FILE: join(root, 'package.json') }, expect: /WASLA_TOOLS_ENV is required/ },
   { entry: runner, env: { RUNNER_COMMANDS_FILE: join(root, 'package.json'), WASLA_TOOLS_ENV: 'development', RUNNER_PRODUCTION: '1' }, expect: /contradicts RUNNER_PRODUCTION=1/ },
+  // Production runners serve plain HTTP with a bearer token: loopback bind only.
+  { entry: runner, env: { RUNNER_COMMANDS_FILE: join(root, 'package.json'), WASLA_TOOLS_ENV: 'production', RUNNER_HOST: '0.0.0.0' }, expect: /RUNNER_HOST 0\.0\.0\.0 is not loopback/ },
+  { entry: vmRunner, env: { WASLA_TOOLS_ENV: 'production', RUNNER_HOST: '0.0.0.0' }, expect: /RUNNER_HOST 0\.0\.0\.0 is not loopback/ },
 ];
 
 let failed = 0;

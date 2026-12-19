@@ -21,7 +21,7 @@
  * | `RUNNER_KVM_PATH` | KVM device to probe; default `/dev/kvm` |
  * | `RUNNER_VM_BWRAP` | bubblewrap used to jail the VMM (new user/mount/PID/net/IPC/UTS/cgroup namespaces); default `/usr/bin/bwrap`. The jail is always on; the runner refuses to start if it cannot be built |
  * | `WASLA_TOOLS_ENV` | `production` or `development`, required unless `NODE_ENV=production`/`RUNNER_PRODUCTION=1` (then production); contradictions refused (`src/posture.ts`) |
- * | `RUNNER_PORT` / `RUNNER_HOST` | listen address; default `127.0.0.1:9200` |
+ * | `RUNNER_PORT` / `RUNNER_HOST` | listen address; default `127.0.0.1:9200`; production refuses a non-loopback host (`runnerListenAddress`) |
  *
  * The digests in the environment are the deployment's pins; `image.json` in
  * the guest directory must agree with them, and every file must hash to its
@@ -33,7 +33,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createRunnerServer } from '../http.js';
+import { createRunnerServer, runnerListenAddress } from '../http.js';
 import { createVMExecutor } from './backend.js';
 import { type GuestImage } from './contracts.js';
 import { type FirecrackerAssets, type VMCommand, firecrackerBackend, firecrackerCapability, probeVmmJail } from './firecracker.js';
@@ -57,6 +57,7 @@ export function vmRunnerFromEnv(env: NodeJS.ProcessEnv = process.env) {
     vmmSeccompDigest: env.RUNNER_GUEST_SECCOMP_DIGEST ?? '',
   };
   const production = postureFromEnv(env) === 'production';
+  const listen = runnerListenAddress(env, 9200, production);
   const dir = env.RUNNER_GUEST_DIR;
   let assets: FirecrackerAssets | undefined;
   let description: GuestDirDescription | undefined;
@@ -110,7 +111,7 @@ export function vmRunnerFromEnv(env: NodeJS.ProcessEnv = process.env) {
       if (engaged) backend.killAll();
     },
   });
-  return { server, backend, capability, production };
+  return { server, backend, capability, production, listen };
 }
 
 const isMain = process.argv[1]?.endsWith('runner/vm/main.js') || process.argv[1]?.endsWith('runner/vm/main.ts');
@@ -122,8 +123,7 @@ if (isMain) {
     process.stderr.write(`${JSON.stringify({ msg: 'vm runner refused to start', error: (error as Error).message })}\n`);
     process.exit(1);
   }
-  const port = Number(process.env.RUNNER_PORT ?? 9200);
-  const host = process.env.RUNNER_HOST ?? '127.0.0.1';
+  const { host, port } = started.listen;
   started.server.listen(port, host, () => {
     process.stdout.write(`${JSON.stringify({ msg: 'vm runner listening', host, port, backend: started.backend.name })}\n`);
   });
