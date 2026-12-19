@@ -3,6 +3,23 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-19 — Node 26 everywhere: image, every CI job, types and engines; the gate refuses a mismatch
+
+- **Finding (FACT, main `71adbab`).** Node 26 is the platform CI/runtime target, but the control-plane image
+  shipped Node 22 (`node:22-bookworm-slim` build, `distroless/nodejs22-debian12` runtime) and four CI jobs
+  (`typecheck, tests, doc gate`, both VM jobs, the S3 job) ran Node 22; only the separate `node26` job ran 26.15.0.
+  The image therefore ran a Node major that the required checks did not test on. `engines` said `>=20` (never tested)
+  and `@types/node` was on the 22 line.
+- **Fix.**
+  - `Dockerfile`: `node:26.15.0-trixie-slim@sha256:d1bc497d…` build, `gcr.io/distroless/nodejs26-debian13:nonroot@sha256:1999add5…`
+    runtime (digests read from the registries on 2026-12-19; distroless publishes Node 26 only on Debian 13, so the
+    build stage moves to trixie too).
+  - `ci.yml`: every `setup-node` uses `26.15.0`. Job names are unchanged (required checks keep their names).
+    New step in `container image`: the built image's `node --version` must have the CI major.
+  - `scripts/check-dockerfile.mjs`: every stage must be a Node image with its major in the name, all stages share
+    one major, and every `node-version` in `ci.yml` has that major. Mismatch fails the required job
+    (`tests/check-dockerfile.test.ts`, mutation cases for each refusal).
+  - `@types/node` `^26.6.12` (Dependabot policy: raise with `node-version`), `engines.node` `>=26`.
 ## 2026-12-18 — T-15: the tool user inside the Firecracker guest gets the sandbox seccomp filter (PR #42)
 
 - **Measured first (FACT).** Commit `966d2684` changed the tests only. `hostile.py` now also tries `socket(AF_VSOCK)`
