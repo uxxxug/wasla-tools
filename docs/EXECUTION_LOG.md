@@ -19,6 +19,17 @@ Earlier history (PR #1–#18) is in the git log; this log starts with the VM wor
   (`0.0.0.0`, `::`, LAN, `::ffff:127.0.0.1`, `127.0.0.1.evil.example`, empty), port validation, and both entry
   points' refusal. Mutation: with the production check disabled, 12 tests fail. `scripts/posture-smoke.mjs` adds
   two built-entry refusals (runner, VM runner).
+## 2026-12-19 — Review governance: four code owners on every path (owner directive §6.1)
+
+- Measured before: `.github/CODEOWNERS` named only @xuuux-voox; ruleset already has `require_code_owner_review`,
+  1 approval, `require_last_push_approval`, `dismiss_stale_reviews_on_push`, thread resolution, strict checks,
+  no bypass actors. All four accounts are collaborators with `admin` (measured 2026-12-19).
+- Change: `.github/CODEOWNERS` = `* @skyosv10-art @reeveero-tech @uxxxug @xuuux-voox`; policy in
+  `docs/REVIEW_POLICY.md` (replaces the 2026-12-15 sole-reviewer policy). Rulesets unchanged.
+- Verify after merge: `GET /repos/waslah-app/tools/codeowners/errors` empty; a PR stays REVIEW_REQUIRED until
+  a code owner other than the author approves its current head.
+
+
 ## 2026-12-18 — T-15: the tool user inside the Firecracker guest gets the sandbox seccomp filter (PR #42)
 
 - **Measured first (FACT).** Commit `966d2684` changed the tests only. `hostile.py` now also tries `socket(AF_VSOCK)`
