@@ -13,7 +13,7 @@
  */
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { runnerClient } from '../src/runner/client.js';
 import type { IsolationProfile, ToolRecord } from '../src/contracts.js';
 
@@ -64,6 +64,8 @@ describe.each([307, 308, 302, 301])('runner answers %i to another host', (status
     const r = redirector(status);
     redirectors.push(r);
     runnerUrl = await listen(r, '127.0.0.1');
+  });
+  beforeEach(() => {
     reached.length = 0;
   });
   const client = () => runnerClient({ url: runnerUrl, token: TOKEN, controlTimeoutMs: 2000 });

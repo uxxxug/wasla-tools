@@ -67,6 +67,13 @@ export function parseRunnerCapabilities(body: unknown): RunnerCapabilities {
   };
 }
 
+/**
+ * Every call uses `redirect: 'error'`: the configured URL is the only place a
+ * request goes. A followed 307/308 would re-send the execute body to any URL
+ * (plain http included, past `runnerUrlTransportGap`) and take that server's
+ * answer as the runner's result, kill-switch acknowledgement or capability
+ * report. Same rule as the Core identity client and the S3 evidence store.
+ */
 export function runnerClient(options: RunnerClientOptions): Required<Executor> {
   const controlTimeout = options.controlTimeoutMs ?? 3000;
   const headers = {
@@ -81,6 +88,7 @@ export function runnerClient(options: RunnerClientOptions): Required<Executor> {
         headers,
         body: '{}',
         signal: AbortSignal.timeout(controlTimeout),
+        redirect: 'error',
       });
       const body = (await response.json().catch(() => ({}))) as { cancelled?: unknown };
       return response.status === 202 && body.cancelled === true;
@@ -92,6 +100,7 @@ export function runnerClient(options: RunnerClientOptions): Required<Executor> {
         headers,
         body: JSON.stringify({ engaged, reason }),
         signal: AbortSignal.timeout(controlTimeout),
+        redirect: 'error',
       });
       const body = (await response.json().catch(() => ({}))) as { engaged?: unknown; message?: unknown };
       if (response.status !== 200 || body.engaged !== engaged) {
@@ -104,6 +113,7 @@ export function runnerClient(options: RunnerClientOptions): Required<Executor> {
         method: 'GET',
         headers: options.token ? { authorization: `Bearer ${options.token}` } : {},
         signal: AbortSignal.timeout(controlTimeout),
+        redirect: 'error',
       });
       if (response.status !== 200) {
         await response.body?.cancel();
@@ -135,6 +145,7 @@ export function runnerClient(options: RunnerClientOptions): Required<Executor> {
             expectedDigest: tool.manifest.source.digest,
           }),
           signal,
+          redirect: 'error',
         });
       } catch (error) {
         if (signal.aborted) throw error;

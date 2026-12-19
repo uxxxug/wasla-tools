@@ -3,6 +3,22 @@
 Newest first. Every entry links the PR and the CI run it was verified by.
 Earlier history (PR #1–#18) is in the git log; this log starts with the VM work.
 
+## 2026-12-19 — the runner client never follows a redirect (follow-up to #43)
+
+- **Finding (FACT, measured on Node 26.15.0).** `runnerClient` (`src/runner/client.ts`) called `fetch` with the default
+  `redirect: 'follow'`. #43 checks the configured runner URL once, at start. A 307/308 from that origin went to any
+  URL, plain `http://` to another host included. The execute body (tool input, isolation profile) was re-sent there,
+  and that server's answer was taken as the runner's. undici drops the bearer token on a cross-origin redirect, so
+  the answering server never proved it holds the runner token. The new test committed first shows 16/16 failing on
+  main:
+  - a forged execution result was accepted;
+  - a forged kill-switch acknowledgement was accepted (an engage could be "confirmed" by a server that is not the runner);
+  - a forged capability report and cancel confirmation were accepted.
+- **Fix.** `redirect: 'error'` on all four calls (execute, cancel, kill switch, capabilities): the same rule as the
+  Core identity client and the S3 evidence destination. A redirect is now a failed run (`runner unreachable`) or a
+  thrown control call. It is never a success.
+- **Tests.** `tests/runner-client-redirect.test.ts` (16): 301/302/307/308 × 4 calls; the redirect target must receive
+  nothing. Existing client tests (`runner-control`, `runner-url-transport`, `runner-tiered`, `e2e`) are unchanged and green.
 ## 2026-12-18 — T-15: the tool user inside the Firecracker guest gets the sandbox seccomp filter (PR #42)
 
 - **Measured first (FACT).** Commit `966d2684` changed the tests only. `hostile.py` now also tries `socket(AF_VSOCK)`
